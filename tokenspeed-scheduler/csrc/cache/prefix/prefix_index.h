@@ -113,8 +113,6 @@ private:
         auto lower_bound(EvictionOrder key) const { return entries_.lower_bound(key); }
         auto upper_bound(EvictionOrder key) const { return entries_.upper_bound(key); }
         std::size_t size() const noexcept { return entries_.size(); }
-        void SetSlruHook(SlruState* hook) noexcept { slru_hook_ = hook; }
-        SlruState* SlruHook() const noexcept { return slru_hook_; }
 
         EvictionOrderMap::iterator Insert(EvictionOrder key, CacheEntryIterator entry) {
             const auto position = entries_.emplace_hint(hint_, key, entry);
@@ -149,6 +147,16 @@ private:
 
         EvictionOrderMap entries_;
         EvictionOrderMap::const_iterator hint_{entries_.end()};
+    };
+
+    // Available-order map with an optional SLRU hook (null on LRU tiers), kept
+    // off OrderIndex so common_order and disk_common_order pay zero extra bytes.
+    class AvailableOrderIndex : public OrderIndex {
+    public:
+        void SetSlruHook(SlruState* hook) noexcept { slru_hook_ = hook; }
+        SlruState* SlruHook() const noexcept { return slru_hook_; }
+
+    private:
         SlruState* slru_hook_{nullptr};
     };
 
@@ -167,7 +175,6 @@ private:
             order_ = &order;
         }
         bool Registered() const noexcept { return order_ != nullptr; }
-        SlruState* SlruHook() const noexcept { return order_ != nullptr ? order_->SlruHook() : nullptr; }
         void Rekey(EvictionOrder key) noexcept {
             FatalCheck(Registered(), "only a registered entry can change age or location");
             auto node = order_->Extract(position_);
@@ -211,8 +218,12 @@ private:
             if (Suspended()) order_ = nullptr;
         }
 
-        using OrderRegistration::Insert;
-        using OrderRegistration::SlruHook;
+        void Insert(AvailableOrderIndex& order, EvictionOrder key, CacheEntryIterator entry) {
+            OrderRegistration::Insert(order, key, entry);
+        }
+        SlruState* SlruHook() const noexcept {
+            return order_ != nullptr ? static_cast<const AvailableOrderIndex*>(order_)->SlruHook() : nullptr;
+        }
         bool Suspended() const noexcept { return !suspended_.empty(); }
         void Suspend() noexcept {
             FatalCheck(Registered(), "only a registered entry can be suspended");
@@ -229,7 +240,7 @@ private:
             }
             OrderRegistration::Rekey(key);
         }
-        void MoveTo(OrderIndex& target, EvictionOrder key) noexcept {
+        void MoveTo(AvailableOrderIndex& target, EvictionOrder key) noexcept {
             if (Suspended()) {
                 suspended_.key() = key;
                 order_ = &target;
@@ -1826,7 +1837,7 @@ private:
         // Tier-1 order maps (tier-0 lives in CacheEntries::available_order and
         // CacheEntries::disk_common_order). Declared so registrations can move
         // nodes between tier 0 and tier 1 without heap allocation.
-        OrderIndex protected_order;
+        AvailableOrderIndex protected_order;
         OrderIndex protected_disk_common_order;
         // O(log N) Protected victim selection: oldest epoch, deepest block first.
         SlruProtectedDemotionMap protected_demotion_order;
@@ -2011,6 +2022,9 @@ private:
         // Declared before `entries` so ~CacheEntries() unbinds every entry's
         // pinned_counter_ while `pinned_entries` and `pinned_by_parent` are still alive.
         std::int32_t pinned_entries{0};
+        // Minimum boundary tokens for a first acquisition or undemotion on this
+        // tier to bump the cleaning wakeup counters below.
+        std::int32_t cleaning_min_tokens{0};
         std::vector<std::int32_t> pinned_by_parent;
         // Owns each CacheEntry once. The maps are non-owning secondary indices
         // into stable list nodes. available_order keeps eviction candidates
@@ -2019,7 +2033,7 @@ private:
         FixedSlotResource entry_memory{SlotShape::ListNodeOf<CacheEntry>(), 256, std::pmr::new_delete_resource()};
         // Registration destructors erase their nodes, so maps (including
         // slru's protected_order / protected_disk_common_order) outlive entries.
-        OrderIndex available_order;
+        AvailableOrderIndex available_order;
         OrderIndex common_order;
         OrderIndex disk_common_order;
         std::unique_ptr<SlruState> slru;
@@ -2039,9 +2053,7 @@ private:
             CacheEntries* entries{nullptr};
         };
         CommonPeer common_peer;
-        bool common_source{false};
         CacheEntries* disk_peer{nullptr};
-        bool disk_source{false};
         // Per-LCM-parent count and compact active list of Host entries also present on Disk (Host only).
         static constexpr std::uint32_t kNoParentPos = std::numeric_limits<std::uint32_t>::max();
         std::vector<std::int32_t> disk_common_by_parent;
@@ -2051,12 +2063,11 @@ private:
         // entry of this tier stands for there.
         BoundaryTree* boundary_tree{nullptr};
         BoundaryTree::EntryKind boundary_entry_kind{};
+        bool common_source{false};
+        bool disk_source{false};
         // Counts the entries that joined, left or moved, so an EvictableEntry
         // can tell that the entry it borrows may be gone or elsewhere.
         std::uint64_t membership{0};
-        // Minimum boundary tokens for a first acquisition or undemotion on this
-        // tier to bump the cleaning wakeup counters below.
-        std::int32_t cleaning_min_tokens{0};
         std::uint64_t qualifying_first_acquires{0};
         std::uint64_t qualifying_undemotions{0};
         // TrackParentEntries: by LCM block id; empty when not tracked.
@@ -2294,6 +2305,8 @@ private:
         entry.available_order.Suspend();
         if (slru != nullptr) [[unlikely]] {
             slru->OnSuspend(entry);
+            entry.unique_observer.Observe(entry.block_ref, restoreAvailableSlru, &entry);
+            return;
         }
         entry.unique_observer.Observe(entry.block_ref, restoreAvailable, &entry);
     }
@@ -2301,7 +2314,12 @@ private:
     static void restoreAvailable(void* context) noexcept {
         auto& entry = *static_cast<CacheEntry*>(context);
         entry.available_order.Resume();
-        if (SlruState* slru = entry.available_order.SlruHook()) [[unlikely]] {
+    }
+
+    static void restoreAvailableSlru(void* context) noexcept {
+        auto& entry = *static_cast<CacheEntry*>(context);
+        entry.available_order.Resume();
+        if (SlruState* slru = entry.available_order.SlruHook()) {
             slru->OnResumeNoexcept(entry);
         }
     }
@@ -2404,7 +2422,7 @@ private:
         entry.last_access_epoch = access_epoch;
         entry.slru_tier = new_tier;
         const EvictionOrder new_order_key = evictionOrder(entry);
-        OrderIndex& target_avail = new_tier == 0 ? cache_index.available_order : slru.protected_order;
+        AvailableOrderIndex& target_avail = new_tier == 0 ? cache_index.available_order : slru.protected_order;
         entry.available_order.MoveTo(target_avail, new_order_key);
         if (entry.ranked_device_member) {
             entry.boundary.node().OnDeviceMemberChange(new_order_key.last_access_epoch,

@@ -116,6 +116,7 @@ public:
     // ineligible. Must not be followed by another Fit call on the same planner.
     bool FitWhole(std::span<const BlockPlacementDemand> block_demands) {
         _assert(!used_parent_fit_, "FitWhole cannot follow a parent-fit selection on the same planner");
+        _assert(!rolled_back_, "FitWhole cannot follow RollbackVictimsTo on the same planner");
         if (plan_.Fits(block_demands)) {
             return true;
         }
@@ -149,6 +150,7 @@ public:
     // Takes victims until the demand fits; false when the tier cannot fund it.
     bool Fit(std::span<const BlockPlacementDemand> block_demands, const VictimSkipPredicate& skip_victim = {}) {
         _assert(!used_parent_fit_, "incremental Fit cannot follow a parent-fit FitWhole");
+        _assert(!rolled_back_, "Fit cannot follow RollbackVictimsTo on the same planner");
         const CacheEvictionCandidates::LocationSet no_request_reclaims{&scratch_};
         return plan_.SelectUntilFits(block_demands, [&] {
             while (const auto copy = nextCopy()) {
@@ -190,18 +192,33 @@ public:
         });
     }
 
+    // Restores victims appended after `victim_count` (e.g. after a failed
+    // incremental Fit() before calling Minimize()). Must not be followed by Fit().
+    void RollbackVictimsTo(std::size_t victim_count) {
+        _assert(victim_count <= victims_.size(), "rollback target exceeds recorded victims");
+        rolled_back_ = true;
+        for (std::size_t i = victims_.size(); i > victim_count; --i) {
+            for (const Member& m : victims_[i - 1].members) {
+                plan_.Restore(m.group_id, m.location);
+            }
+        }
+        victims_.resize(victim_count);
+    }
+
     void Minimize(std::span<const BlockPlacementDemand> block_demands) {
         if (!enforce_host_prefix_closure_) {
             victims_ = plan_.Minimize(std::move(victims_), block_demands);
             return;
         }
-        // Reverse order decides parents before children: never restore a child
-        // whose parent stayed evicted (or was pre-seeded as evicted).
+        // Reverse order decides parents before children: never restore a
+        // prefix-closed KV child whose parent stayed evicted (or was pre-seeded
+        // as evicted).
         FlatHashSet<const BoundaryTree::Node*> evicted_closed_nodes{&scratch_};
         for (auto it = victims_.rbegin(); it != victims_.rend(); ++it) {
             if (it->members.empty()) continue;
             bool parent_evicted = false;
             for (const Member& m : it->members) {
+                if (!groups_[m.group_id].Matcher().IsPrefixClosed()) continue;
                 const BoundaryTree::Node* node = groups_[m.group_id].Index().BoundaryOf(pool_, m.location);
                 if (node != nullptr && node->parent != nullptr &&
                     (evicted_closed_nodes.contains(node->parent) || seeded_closed_nodes_.contains(node->parent))) {
@@ -403,6 +420,7 @@ private:
     CheckpointAging aging_;
     bool copies_initialized_{false};
     bool used_parent_fit_{false};
+    bool rolled_back_{false};
     std::size_t parent_fit_group_scans_{0};
     std::size_t parent_fit_block_candidates_{0};
     std::unique_ptr<HostCopyCursor> copy_cursor_;

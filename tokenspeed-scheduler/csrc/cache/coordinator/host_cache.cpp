@@ -326,9 +326,11 @@ HostCache::HostPlacementPlan HostCache::planHostBoundaries(std::span<const std::
     for (const HostSegmentRows& boundary : boundaries.subspan(plan.num_placed)) {
         for (std::size_t row = boundary.first_row; row < boundary.past_end_row; ++row)
             ++block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
+        const std::size_t victims_before = incremental_planner.Victims().size();
         if (!incremental_planner.Fit(block_demands)) {
             for (std::size_t row = boundary.first_row; row < boundary.past_end_row; ++row)
                 --block_demands[group_ids[row]].blocks_by_bucket[buckets[row]];
+            incremental_planner.RollbackVictimsTo(victims_before);
             break;
         }
         ++plan.num_placed;

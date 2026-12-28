@@ -1979,6 +1979,99 @@ TEST(SlruHostCache, WriteBackPureKvRepeatedSinglePageEvictionsOnDeviceMirroredCh
     EXPECT_TRUE(coord.ClearCache());
 }
 
+TEST(SlruHostCache, FailedRetractionBoundaryRollsBackVictimsAndLeavesHostCheckpointUsable) {
+    // Regression test: under write-back SLRU, two reclaimable Host slots hold
+    // a duplicate KV page P0 and the State checkpoint for P1, while both KV
+    // pages [P0, P1] stay on Device. For boundary 0 (unrelated KV) followed by
+    // boundary 1 (KV + State, which cannot fit), planHostBoundaries seeds P0
+    // for boundary 0 and incremental Fit tries P1's State checkpoint before
+    // failing. Rolling back failed-Fit victims and scoping Minimize's parent
+    // guard to prefix-closed KV pages must leave P1's Host State checkpoint
+    // intact and usable by ProbeHostSuffix over the complete Device KV prefix.
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+        CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+    };
+    BlockPool device{8, {1, 1}};
+    BlockPool host{2, {1, 1}};
+    auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                 /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                 /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                 /*checkpoint_retention_requests=*/0);
+    coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    const auto tokens = TokenRun(2 * kPageTokens, 50000);
+    const auto hashes = HashPages(tokens);
+    std::vector<BlockTable> tables(2);
+    auto adm = AdmitForTest(coord, tables, 2 * kPageTokens);
+    ASSERT_TRUE(adm.has_value());
+    CacheCompletedBlocksForTest(coord, tables, hashes, adm->access_epoch, 0, 2 * kPageTokens,
+                                CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                /*publish_state=*/true);
+    {
+        CacheBlockRef hkv = host.AcquireBlock(0);
+        ASSERT_TRUE(hkv);
+        coord.Host().CacheHostBlock(hkv, KeyOf(hashes[0], 0),
+                                    PrefixCacheIndex::CachedBlockMetadata{
+                                        .eviction = {.last_access_epoch = adm->access_epoch,
+                                                     .logical_block_index = 0,
+                                                     .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                    });
+        CacheBlockRef hstate = host.AcquireBlock(1);
+        ASSERT_TRUE(hstate);
+        coord.Host().CacheHostBlock(hstate, KeyOf(hashes[1], 1),
+                                    PrefixCacheIndex::CachedBlockMetadata{
+                                        .eviction = {.last_access_epoch = adm->access_epoch,
+                                                     .logical_block_index = 1,
+                                                     .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                    });
+    }
+    coord.Free(tables);
+    // Keep both KV pages [P0, P1] on Device while leaving P1's State only on Host.
+    ASSERT_TRUE(coord.GroupPrefixIndex(1).Invalidate(device, KeyOf(hashes[1], 1)));
+    ASSERT_TRUE(coord.GroupPrefixIndex(0).Contains(device, KeyOf(hashes[0], 0)));
+    ASSERT_TRUE(coord.GroupPrefixIndex(0).Contains(device, KeyOf(hashes[1], 0)));
+    ASSERT_FALSE(coord.GroupPrefixIndex(1).Contains(device, KeyOf(hashes[1], 1)));
+
+    const auto& prober = std::as_const(coord).Prober();
+    const auto& store = std::as_const(coord).Store();
+    const PromptPrefix prompt{.prefix_hashes = hashes, .tokens = tokens, .max_tokens = 2 * kPageTokens};
+    const auto keys = prober.PreparePrefixKeys(hashes);
+    {
+        const PrefixProbe::Tier dev_probe = prober.ProbeTier(prompt, *keys, store.MatchOrder(), /*claim_partial=*/true);
+        const auto host_suffix = prober.ProbeHostSuffix(prompt, *keys, store.MatchOrder(), /*above_tokens=*/0,
+                                                        /*extra_hits=*/nullptr, dev_probe);
+        ASSERT_EQ(host_suffix.host.num_common_tokens, 2 * kPageTokens);
+    }
+
+    // Boundary 0 needs 1 KV slot; boundary 1 needs 1 KV + 1 State slot (fails).
+    const std::array<std::uint32_t, 3> groups{0, 0, 1};
+    const std::array<std::int32_t, 3> buckets{0, 0, 0};
+    const std::array<HostCache::HostSegmentRows, 2> boundaries{
+        HostCache::HostSegmentRows{.first_row = 0, .past_end_row = 1},
+        HostCache::HostSegmentRows{.first_row = 1, .past_end_row = 3},
+    };
+    EXPECT_EQ(coord.Host().NumHostBoundariesThatFit(groups, buckets, boundaries), 1u);
+    auto batch = coord.Host().AcquireHostBoundaries(groups, buckets, boundaries);
+    EXPECT_EQ(batch.stats.allocated, 1u);
+    EXPECT_TRUE(static_cast<bool>(batch.blocks[0]));
+    EXPECT_FALSE(static_cast<bool>(batch.blocks[1]));
+    EXPECT_FALSE(static_cast<bool>(batch.blocks[2]));
+    EXPECT_FALSE(coord.Host().ContainsHostCachedBlock(KeyOf(hashes[0], 0)));
+    EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(KeyOf(hashes[1], 1)));
+
+    // ProbeHostSuffix must still resume from P1's Host State checkpoint over
+    // the complete Device KV prefix [P0, P1].
+    const PrefixProbe::Tier dev_after = prober.ProbeTier(prompt, *keys, store.MatchOrder(), /*claim_partial=*/true);
+    const auto suffix_after = prober.ProbeHostSuffix(prompt, *keys, store.MatchOrder(), /*above_tokens=*/0,
+                                                     /*extra_hits=*/nullptr, dev_after);
+    EXPECT_EQ(suffix_after.host.num_common_tokens, 2 * kPageTokens);
+    EXPECT_EQ(prober.ProbePromptPrefix(prompt).host.num_common_tokens, 2 * kPageTokens);
+
+    batch.blocks.clear();
+    EXPECT_TRUE(coord.ClearCache());
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace tokenspeed
