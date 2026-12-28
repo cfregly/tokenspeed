@@ -55,7 +55,12 @@ if current_platform().is_nvidia:
     try:
         from tokenspeed_kernel._triton import tl, triton
         from tokenspeed_kernel.ops.sampling.triton.draft_prob_verify import (
+            _chain_bin,
+            _chain_cut,
+            _chain_mass,
+            _draw_chain_row,
             _empty_residual_target_mode,
+            _use_fixed_chain_mass,
         )
         from tokenspeed_kernel.thirdparty.cuda.sampling_chain import (
             chain_speculative_sampling_target_only as _flashinfer_chain_speculative_sampling_target_only,
@@ -216,9 +221,10 @@ if current_platform().is_nvidia:
                 diff = tl.maximum(q - p, 0.0)
             else:
                 diff = q
-            # Preserve small weights even when a dominant token shares this tile.
+            fixed: tl.constexpr = tile_mass_ptr.dtype.element_ty == tl.int64
             tl.store(
-                tile_mass_ptr + row * tiles + tile, tl.sum(diff.to(tl.float64), axis=0)
+                tile_mass_ptr + row * tiles + tile,
+                tl.sum(_chain_mass(diff, fixed), axis=0),
             )
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
@@ -277,10 +283,12 @@ if current_platform().is_nvidia:
             )
             total = tl.sum(masses, axis=0)
             cum = tl.cumsum(masses, axis=0)
-            u = tl.load(final_coins_ptr + row).to(tl.float64) * total
-            hit = t_mask & (masses > 0.0) & (cum > u)
-            blk = tl.min(tl.where(hit, t_offs, tiles), axis=0)
-            last_tile = tl.max(tl.where(t_mask & (masses > 0.0), t_offs, -1), axis=0)
+            fixed: tl.constexpr = tile_mass_ptr.dtype.element_ty == tl.int64
+            coin = tl.load(final_coins_ptr + row)
+            u = _chain_cut(coin, total, fixed)
+            tile_hit = t_mask & (masses > 0) & (cum > u)
+            blk = tl.min(tl.where(tile_hit, t_offs, tiles), axis=0)
+            last_tile = tl.max(tl.where(t_mask & (masses > 0), t_offs, -1), axis=0)
             blk = tl.where(blk < tiles, blk, last_tile)
             acc = tl.load(accept_num_ptr + row).to(tl.int64)
             target_base = target_probs_ptr + row * tp_row_stride + acc * tp_step_stride
@@ -288,9 +296,9 @@ if current_platform().is_nvidia:
             if has_pool_idx:
                 slot = tl.load(pool_idx_ptr + row).to(tl.int64)
             draft_base = draft_probs_ptr + slot * dp_slot_stride + acc * dp_step_stride
-            sampled = vocab_size - 1
-            if (total > 0.0) & (blk >= 0):
-                before = tl.sum(tl.where(t_offs == blk - 1, cum, 0.0), axis=0)
+            sampled = tl.full((), -1, tl.int32)
+            if (total > 0) & (blk >= 0):
+                before = tl.sum(tl.where(t_offs == blk - 1, cum, 0), axis=0)
                 cols = blk * block_v + tl.arange(0, block_v)
                 mask = cols < vocab_size
                 q = tl.load(
@@ -308,19 +316,32 @@ if current_platform().is_nvidia:
                     diff = tl.maximum(q - p, 0.0)
                 else:
                     diff = q
-                # Keep the scan and its threshold at the precision of the tile masses.
-                prefix = before + tl.cumsum(diff.to(tl.float64), axis=0)
-                cand = tl.min(
-                    tl.where(mask & (diff > 0.0) & (prefix > u), cols, vocab_size),
-                    axis=0,
-                )
-                last_tok = tl.max(tl.where(mask & (diff > 0.0), cols, -1), axis=0)
-                sampled = tl.where(
-                    cand < vocab_size,
-                    cand,
-                    tl.where(last_tok >= 0, last_tok, vocab_size - 1),
-                )
-            elif (total == 0.0) & (acc < num_draft - 1):
+                weights = _chain_mass(diff, fixed)
+                prefix = before + tl.cumsum(weights, axis=0)
+                last_tok = tl.full((), -1, tl.int32)
+                if fixed:
+                    hit = mask & _chain_bin(prefix, weights, u, vocab_size, True)
+                else:
+                    # Reuse the FP32 validity mask for the scan and recovery.
+                    positive = mask & (diff > 0.0)
+                    hit = positive & (prefix > u)
+                    last_tok = tl.max(tl.where(positive, cols, -1), axis=0)
+                cand = tl.min(tl.where(hit, cols, vocab_size), axis=0)
+                sampled = tl.where(cand < vocab_size, cand, last_tok)
+            if fixed:
+                if sampled < 0:
+                    q_cols = tl.where(acc < num_draft - 1, vocab_size, 0)
+                    sampled = _draw_chain_row(
+                        target_base,
+                        draft_base,
+                        q_cols,
+                        vocab_size,
+                        reject_thresh,
+                        coin,
+                        block_v,
+                        False,
+                    )
+            if (sampled < 0) & (acc < num_draft - 1):
                 # Only a recorded proposal can lose its residual to FP32 rounding.
                 # Keep the sentinel for padding and absent proposals.
                 draft_id = tl.load(candidates_ptr + row * num_draft + acc + 1)
@@ -330,6 +351,7 @@ if current_platform().is_nvidia:
                         target_base, vocab_size, block_v
                     )
                     sampled = tl.where(best > 0.0, token, sampled)
+            sampled = tl.where(sampled >= 0, sampled, vocab_size - 1)
             tl.store(predicts_ptr + row * num_draft + acc, sampled.to(tl.int32))
             if enable_pdl:
                 tl.extra.cuda.gdc_launch_dependents()
@@ -493,7 +515,7 @@ if current_platform().is_nvidia:
             with torch.cuda.device(target_probs.device):
                 tile_mass = torch.empty(
                     (batch_size, tiles),
-                    dtype=torch.float64,
+                    dtype=torch.int64 if _use_fixed_chain_mass() else torch.float64,
                     device=target_probs.device,
                 )
                 _triton_chain_verify_accept[(batch_size,)](
