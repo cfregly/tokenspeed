@@ -1616,7 +1616,7 @@ public:
             countInParent(*cache_index, to->Location(), entry_it->last_access_epoch);
         }
         if (entry_it->available_order.Suspended()) {
-            entry_it->unique_observer.Observe(entry_it->block_ref, restoreAvailable, &*entry_it);
+            observeAvailableRestore(*entry_it, cache_index->slru != nullptr);
         }
     }
 
@@ -2297,6 +2297,10 @@ private:
         entry.use_observer.Observe(entry.block_ref, recordCheckpointRelease, &entry);
     }
 
+    static void observeAvailableRestore(CacheEntry& entry, bool slru_enabled) noexcept {
+        entry.unique_observer.Observe(entry.block_ref, slru_enabled ? restoreAvailableSlru : restoreAvailable, &entry);
+    }
+
     static void suspendEntry(CacheEntry& entry) {
         if (entry.available_order.Suspended()) {
             return;
@@ -2305,10 +2309,8 @@ private:
         entry.available_order.Suspend();
         if (slru != nullptr) [[unlikely]] {
             slru->OnSuspend(entry);
-            entry.unique_observer.Observe(entry.block_ref, restoreAvailableSlru, &entry);
-            return;
         }
-        entry.unique_observer.Observe(entry.block_ref, restoreAvailable, &entry);
+        observeAvailableRestore(entry, slru != nullptr);
     }
 
     static void restoreAvailable(void* context) noexcept {

@@ -2072,6 +2072,126 @@ TEST(SlruHostCache, FailedRetractionBoundaryRollsBackVictimsAndLeavesHostCheckpo
     EXPECT_TRUE(coord.ClearCache());
 }
 
+TEST(SlruHostCache, RelocateSuspendedProtectedAndLeafEntryResumesAndDemotesCleanly) {
+    // Regression test: relocating a pinned + suspended entry on a Host SLRU tier
+    // must re-register `restoreAvailableSlru` (not plain `restoreAvailable`) so
+    // releasing the pin restores both `suspended_demotion_nodes` and
+    // `suspended_leaf_nodes`. Otherwise the next pin/suspend aborts in OnSuspend
+    // and touching/demoting loses track of the entry.
+    const std::vector<CacheGroupSpec> specs{
+        CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+    };
+    BlockPool device{8, {1}};
+    BlockPool host{4, {1}};  // 75% Protected cap = 3; 2 cached pages + 1 relocation dest fit cleanly.
+    auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                 /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                 /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                 /*checkpoint_retention_requests=*/0);
+    coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    const auto tokens = TokenRun(2 * kPageTokens, 60000);
+    const auto hashes = HashPages(tokens);
+    std::vector<BlockTable> tables(1);
+    auto adm = AdmitForTest(coord, tables, 2 * kPageTokens);
+    ASSERT_TRUE(adm.has_value());
+    CacheCompletedBlocksForTest(coord, tables, hashes, adm->access_epoch, 0, 2 * kPageTokens,
+                                CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                /*publish_state=*/false);
+    for (std::int32_t p = 0; p < 2; ++p) {
+        CacheBlockRef hblk = host.AcquireBlock(0);
+        ASSERT_TRUE(hblk);
+        coord.Host().CacheHostBlock(hblk, KeyOf(hashes[static_cast<std::size_t>(p)]),
+                                    PrefixCacheIndex::CachedBlockMetadata{
+                                        .eviction = {.last_access_epoch = adm->access_epoch,
+                                                     .logical_block_index = p,
+                                                     .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                    });
+    }
+    coord.Free(tables);
+    ASSERT_TRUE(coord.ClearDeviceCache());
+
+    PrefixCacheIndex& index = coord.GroupPrefixIndex(0);
+    const CacheKey leaf_key = KeyOf(hashes[1]);
+
+    // Promote Host leaf P1 to Protected (tier 1) so it lives in both
+    // protected_demotion_order and host_leaf_order[1].
+    coord.Host().TouchHostKeys(std::span{&leaf_key, 1}, /*promote_slru=*/true);
+    ASSERT_EQ(index.SlruProtectedCount(host), 1);
+    ASSERT_EQ(index.Inspect(host, leaf_key)->metadata.eviction.slru_tier, 1u);
+
+    const auto drain_host_leaves = [&]() {
+        std::vector<CacheBlockLocation> leaves;
+        PrefixCacheIndex::EvictionCursor cursor;
+        std::vector<PrefixCacheIndex::EvictionCandidate> batch;
+        const PrefixCacheIndex::EvictionRank max_rank{.slru_tier = 1,
+                                                      .epoch = std::numeric_limits<std::uint64_t>::max()};
+        while (index.NextHostLeafEvictionRank(host, cursor, max_rank, batch)) {
+            for (const auto& c : batch) leaves.push_back(c.location);
+            batch.clear();
+        }
+        return leaves;
+    };
+
+    // Pin P1, trigger lazy suspension (populates suspended_demotion_nodes and
+    // suspended_leaf_nodes), relocate to a fresh Host block, then unpin.
+    CacheBlockLocation loc_after_first_relocate{};
+    {
+        CacheBlockRef pin = index.Find(host, leaf_key);
+        ASSERT_TRUE(pin);
+        const CacheBlockLocation from = pin->Location();
+        EXPECT_TRUE(drain_host_leaves().empty());
+
+        CacheBlockRef dest = host.AcquireBlock(0);
+        ASSERT_TRUE(dest);
+        loc_after_first_relocate = dest->Location();
+        index.Relocate(host, from, dest);
+        // Drop dest and pin so P1 becomes unique and triggers restoreAvailableSlru.
+    }
+
+    // P1 must be restored to host_leaf_order[1] at its relocated location.
+    EXPECT_EQ(drain_host_leaves(), (std::vector<CacheBlockLocation>{loc_after_first_relocate}));
+
+    // Touching P1 after unpinning must cleanly rekey Protected + leaf indices.
+    coord.Host().TouchHostKeys(std::span{&leaf_key, 1}, /*promote_slru=*/true);
+    EXPECT_EQ(index.Inspect(host, leaf_key)->metadata.eviction.slru_tier, 1u);
+
+    // Re-pinning and re-suspending P1 must NOT abort on stale suspended entries.
+    {
+        CacheBlockRef pin_again = index.Find(host, leaf_key);
+        ASSERT_TRUE(pin_again);
+        EXPECT_TRUE(drain_host_leaves().empty());
+    }
+    EXPECT_EQ(drain_host_leaves(), (std::vector<CacheBlockLocation>{loc_after_first_relocate}));
+
+    // Demoting oldest Protected must find and demote P1 cleanly to tier 0.
+    const std::uint64_t demote_epoch = CacheCoordinatorTestAccess::NextAccessEpoch(coord);
+    EXPECT_TRUE(index.DemoteOldestProtected(host, demote_epoch));
+    EXPECT_EQ(index.SlruProtectedCount(host), 0);
+    EXPECT_EQ(index.Inspect(host, leaf_key)->metadata.eviction.slru_tier, 0u);
+    EXPECT_EQ(drain_host_leaves(), (std::vector<CacheBlockLocation>{loc_after_first_relocate}));
+
+    // Also cover relocating a suspended Probationary (tier 0) Host leaf.
+    CacheBlockLocation loc_after_second_relocate{};
+    {
+        CacheBlockRef pin_prob = index.Find(host, leaf_key);
+        ASSERT_TRUE(pin_prob);
+        EXPECT_TRUE(drain_host_leaves().empty());
+        CacheBlockRef dest2 = host.AcquireBlock(0);
+        ASSERT_TRUE(dest2);
+        loc_after_second_relocate = dest2->Location();
+        index.Relocate(host, loc_after_first_relocate, dest2);
+    }
+    EXPECT_EQ(drain_host_leaves(), (std::vector<CacheBlockLocation>{loc_after_second_relocate}));
+    {
+        CacheBlockRef pin_prob_again = index.Find(host, leaf_key);
+        ASSERT_TRUE(pin_prob_again);
+        EXPECT_TRUE(drain_host_leaves().empty());
+    }
+    EXPECT_EQ(drain_host_leaves(), (std::vector<CacheBlockLocation>{loc_after_second_relocate}));
+
+    EXPECT_TRUE(coord.ClearCache());
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace tokenspeed
