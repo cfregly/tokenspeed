@@ -1767,6 +1767,218 @@ TEST(SlruHostCache, WriteBackPureKvLazySegmentPlannerPrioritizesDeviceDuplicates
     }
 }
 
+TEST(SlruHostCache, WriteBackPureKvMultiBlockLeafSplitByProtectedCapDemotion) {
+    // Regression test: when a multi-block leaf's members are split across SLRU
+    // tiers by Protected cap demotion (e.g., group 0 demoted to (tier=0, epoch=20)
+    // while group 1 stays at (tier=1, epoch=12)), both dirty and Disk-clean
+    // segment planners must compute the lexicographic max EvictionRank ((1, 12)),
+    // never (1, 20), so the leaf is evictable and a skipped Disk-clean member
+    // never exposes its parent while the leaf remains.
+    for (const bool with_disk : {false, true}) {
+        const std::vector<CacheGroupSpec> specs{
+            CacheGroupSpec{
+                .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+            CacheGroupSpec{
+                .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+        };
+        BlockPool device{8, {1, 1}};
+        BlockPool host{4, {1, 1}};  // 4 parents across 2 groups -> pool-wide 75% Protected cap = 3 blocks
+        std::unique_ptr<BlockPool> disk;
+        if (with_disk) {
+            disk = std::make_unique<BlockPool>(8, std::vector<std::int32_t>{1, 1});
+        }
+        auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host, disk.get(),
+                                     /*snapshot_pool=*/nullptr, /*stream_device_cache_to_host=*/false,
+                                     /*write_back_evictions=*/true, /*checkpoint_retention_requests=*/0);
+        coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        const auto tokens = TokenRun(2 * kPageTokens, with_disk ? 2000 : 1000);
+        const auto hashes = HashPages(tokens);
+        std::vector<BlockTable> tables(2);
+        auto adm = AdmitForTest(coord, tables, 2 * kPageTokens);
+        ASSERT_TRUE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, hashes, adm->access_epoch, 0, 2 * kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                    /*publish_state=*/false);
+        for (std::int32_t p = 0; p < 2; ++p) {
+            for (std::uint32_t g = 0; g < 2; ++g) {
+                CacheBlockRef hblk = host.AcquireBlock(g);
+                ASSERT_TRUE(hblk);
+                coord.Host().CacheHostBlock(hblk, KeyOf(hashes[static_cast<std::size_t>(p)], g),
+                                            PrefixCacheIndex::CachedBlockMetadata{
+                                                .eviction = {.last_access_epoch = adm->access_epoch,
+                                                             .logical_block_index = p,
+                                                             .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                            });
+                if (with_disk) {
+                    CacheBlockRef dblk = disk->AcquireBlock(g);
+                    ASSERT_TRUE(dblk);
+                    coord.Disk().CacheDiskBlock(dblk, KeyOf(hashes[static_cast<std::size_t>(p)], g),
+                                                PrefixCacheIndex::CachedBlockMetadata{
+                                                    .eviction = {.last_access_epoch = adm->access_epoch,
+                                                                 .logical_block_index = p,
+                                                                 .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                                });
+                }
+            }
+        }
+        coord.Free(tables);
+        ASSERT_TRUE(coord.ClearDeviceCache());
+
+        // Promote (g0, P1), then (g1, P1), then (g0, P0) -> fills Protected cap (3/3).
+        const CacheKey k_p1_g0 = KeyOf(hashes[1], 0);
+        const CacheKey k_p1_g1 = KeyOf(hashes[1], 1);
+        const CacheKey k_p0_g0 = KeyOf(hashes[0], 0);
+        const CacheKey k_p0_g1 = KeyOf(hashes[0], 1);
+        coord.Host().TouchHostKeys(std::span{&k_p1_g0, 1}, /*promote_slru=*/true);
+        coord.Host().TouchHostKeys(std::span{&k_p1_g1, 1}, /*promote_slru=*/true);
+        coord.Host().TouchHostKeys(std::span{&k_p0_g0, 1}, /*promote_slru=*/true);
+        // Promoting (g1, P0) exceeds cap 3 and demotes oldest Protected = (g0, P1)
+        // to Probationary at a NEWER epoch while (g1, P1) stays Protected at its older epoch!
+        coord.Host().TouchHostKeys(std::span{&k_p0_g1, 1}, /*promote_slru=*/true);
+
+        const auto snap_p1_g0 = coord.GroupPrefixIndex(0).Inspect(host, k_p1_g0);
+        const auto snap_p1_g1 = coord.GroupPrefixIndex(1).Inspect(host, k_p1_g1);
+        ASSERT_TRUE(snap_p1_g0.has_value() && snap_p1_g1.has_value());
+        EXPECT_EQ(snap_p1_g0->metadata.eviction.slru_tier, 0);
+        EXPECT_EQ(snap_p1_g1->metadata.eviction.slru_tier, 1);
+        EXPECT_GT(snap_p1_g0->metadata.eviction.last_access_epoch, snap_p1_g1->metadata.eviction.last_access_epoch);
+
+        // Request 1 block via AcquireHostSegments: must evict leaf P1 whole
+        // (never strand/drop the write, and never expose/evict P0 before P1!).
+        const std::array<std::uint32_t, 1> groups{0};
+        const std::array<std::int32_t, 1> buckets{0};
+        const std::array<HostCache::HostSegmentRows, 1> segs{
+            HostCache::HostSegmentRows{.first_row = 0, .past_end_row = 1}};
+        auto batch = coord.Host().AcquireHostSegments(groups, buckets, segs);
+        ASSERT_EQ(batch.stats.allocated, 1u) << "with_disk=" << with_disk;
+        EXPECT_FALSE(coord.Host().ContainsHostCachedBlock(k_p1_g0)) << "with_disk=" << with_disk;
+        EXPECT_FALSE(coord.Host().ContainsHostCachedBlock(k_p1_g1)) << "with_disk=" << with_disk;
+        EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(k_p0_g0)) << "with_disk=" << with_disk;
+        EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(k_p0_g1)) << "with_disk=" << with_disk;
+        EXPECT_TRUE(coord.ClearCache());
+    }
+}
+
+TEST(SlruHostCache, MinimizeDoesNotRestoreChildWhenDeviceHasPageZeroGap) {
+    // Regression test: when Device lacks page 0 but holds page 1, evicting
+    // [page 2 (bucket 0), page 1 (bucket 1)] for a bucket-1 demand must NOT
+    // allow Minimize to restore page 2 under evicted page 1.
+    const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
+        .attn_kind = AttnKind::kFull,
+        .cache_blocks_per_lcm_block = 2,
+        .block_granularity = kPageTokens,
+        .shard_count = 2,
+    }};
+    BlockPool device{4, {2}};
+    BlockPool host{2, {2}};  // 2 slots in bucket 0, 2 slots in bucket 1
+    auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                 /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                 /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/false,
+                                 /*checkpoint_retention_requests=*/0);
+    coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    const auto tokens = TokenRun(3 * kPageTokens, 3000);
+    const auto hashes = HashPages(tokens);
+    std::vector<BlockTable> tables(1);
+    auto adm = AdmitForTest(coord, tables, 3 * kPageTokens);
+    ASSERT_TRUE(adm.has_value());
+    CacheCompletedBlocksForTest(coord, tables, hashes, adm->access_epoch, 0, 3 * kPageTokens,
+                                CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                /*publish_state=*/false);
+    // Hold 1 bucket-1 slot pinned so [P0 -> b0, P1 -> b1, P2 -> b0] fills Host.
+    auto pinned_b1 = host.AcquireBlocksInBuckets(0, std::array<std::int32_t, 1>{1});
+    ASSERT_EQ(pinned_b1.size(), 1u);
+    const std::array<std::int32_t, 3> page_buckets{0, 1, 0};
+    for (std::int32_t p = 0; p < 3; ++p) {
+        const std::array<std::int32_t, 1> one_bucket{page_buckets[static_cast<std::size_t>(p)]};
+        auto hblks = host.AcquireBlocksInBuckets(0, one_bucket);
+        ASSERT_EQ(hblks.size(), 1u);
+        coord.Host().CacheHostBlock(hblks[0], KeyOf(hashes[static_cast<std::size_t>(p)]),
+                                    PrefixCacheIndex::CachedBlockMetadata{
+                                        .eviction = {.last_access_epoch = 10 + static_cast<std::uint64_t>(p),
+                                                     .logical_block_index = p,
+                                                     .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                    });
+    }
+    coord.Free(tables);
+    // Create a page-0 gap on Device while keeping P1 resident on Device.
+    ASSERT_TRUE(coord.GroupPrefixIndex(0).Invalidate(device, KeyOf(hashes[0])));
+    ASSERT_TRUE(coord.GroupPrefixIndex(0).Contains(device, KeyOf(hashes[1])));
+    ASSERT_FALSE(coord.GroupPrefixIndex(0).Contains(device, KeyOf(hashes[0])));
+
+    // Demand 1 block in bucket 1 via AcquireHostBlocks (TierEvictionPlanner):
+    // evicts leaf P2 (bucket 0), then P1 (bucket 1). Minimize must keep BOTH
+    // P1 and P2 evicted instead of restoring P2 under evicted P1.
+    const std::array<std::uint32_t, 1> groups{0};
+    const std::array<std::int32_t, 1> buckets{1};
+    auto batch = coord.Host().AcquireHostBlocks(groups, buckets);
+    ASSERT_EQ(batch.stats.allocated, 1u);
+    EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(KeyOf(hashes[0])));
+    EXPECT_FALSE(coord.Host().ContainsHostCachedBlock(KeyOf(hashes[1])));
+    EXPECT_FALSE(coord.Host().ContainsHostCachedBlock(KeyOf(hashes[2])));
+
+    batch.blocks.clear();
+    pinned_b1.clear();
+    EXPECT_TRUE(coord.ClearCache());
+}
+
+TEST(SlruHostCache, WriteBackPureKvRepeatedSinglePageEvictionsOnDeviceMirroredChainStayFast) {
+    // Regression test: a long chain mirrored on BOTH Device and Host has only
+    // 1 Host leaf but N common entries. Repeated single-page AcquireHostSegments
+    // calls must choose the smaller Host-leaf traversal (O(1) per call) instead
+    // of scanning all N common entries on every eviction.
+    constexpr std::int32_t kChainLen = 256;
+    const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
+        .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
+    BlockPool device{kChainLen + 4, {1}};
+    BlockPool host{kChainLen, {1}};
+    auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                 /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                 /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                 /*checkpoint_retention_requests=*/0);
+    coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    const auto tokens = TokenRun(kChainLen * kPageTokens, 40000);
+    const auto hashes = HashPages(tokens);
+    std::vector<BlockTable> tables(1);
+    auto adm = AdmitForTest(coord, tables, kChainLen * kPageTokens);
+    ASSERT_TRUE(adm.has_value());
+    CacheCompletedBlocksForTest(coord, tables, hashes, adm->access_epoch, 0, kChainLen * kPageTokens,
+                                CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                /*publish_state=*/false);
+    for (std::int32_t p = 0; p < kChainLen; ++p) {
+        CacheBlockRef hblk = host.AcquireBlock(0);
+        ASSERT_TRUE(hblk);
+        coord.Host().CacheHostBlock(hblk, KeyOf(hashes[static_cast<std::size_t>(p)]),
+                                    PrefixCacheIndex::CachedBlockMetadata{
+                                        .eviction = {.last_access_epoch = adm->access_epoch,
+                                                     .logical_block_index = p,
+                                                     .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                    });
+    }
+    coord.Free(tables);
+    // Keep all kChainLen pages resident on Device while reclaiming Host one page at a time.
+    std::vector<CacheBlockRef> held_replacements;
+    held_replacements.reserve(kChainLen);
+    for (std::int32_t step = 0; step < kChainLen; ++step) {
+        const std::array<std::uint32_t, 1> groups{0};
+        const std::array<std::int32_t, 1> buckets{0};
+        const std::array<HostCache::HostSegmentRows, 1> segs{
+            HostCache::HostSegmentRows{.first_row = 0, .past_end_row = 1}};
+        auto batch = coord.Host().AcquireHostSegments(groups, buckets, segs);
+        ASSERT_EQ(batch.stats.allocated, 1u);
+        const std::size_t expected_evicted = static_cast<std::size_t>(kChainLen - 1 - step);
+        EXPECT_FALSE(coord.Host().ContainsHostCachedBlock(KeyOf(hashes[expected_evicted])));
+        if (expected_evicted > 0) {
+            EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(KeyOf(hashes[expected_evicted - 1])));
+        }
+        held_replacements.push_back(std::move(batch.blocks[0]));
+    }
+    held_replacements.clear();
+    EXPECT_TRUE(coord.ClearCache());
+}
+
 }  // namespace
 }  // namespace test
 }  // namespace tokenspeed

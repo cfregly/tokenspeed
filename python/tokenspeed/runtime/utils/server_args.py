@@ -4933,12 +4933,12 @@ class ServerArgs:
             default=ServerArgs.prefix_cache_evict_policy,
             help="Prefix-cache retention policy. SLRU applies 2-tier "
             "probationary/protected eviction to a local Host L2 cache "
-            "(requiring prefix caching and --enable-kvstore; for a shared "
-            "L2 pool, pass --prefix-cache-evict-policy slru to the shared L2 "
-            "owner instead of the engine rank) while keeping Device L1 LRU. "
-            "GDS jointly manages Device and Host retention and requires State "
-            "cache groups, prefix caching and explicit prefill cost D E. "
-            "Disk keeps its existing replacement policy.",
+            "(requiring prefix caching and leaving --disable-kvstore unset; "
+            "for a shared L2 pool, pass --prefix-cache-evict-policy slru to "
+            "the shared L2 owner instead of the engine rank) while keeping "
+            "Device L1 LRU. GDS jointly manages Device and Host retention "
+            "and requires State cache groups, prefix caching and explicit "
+            "prefill cost D E. Disk keeps its existing replacement policy.",
         )
         parser.add_argument(
             "--prefix-cache-gds-prefill-cost",

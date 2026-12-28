@@ -57,7 +57,11 @@ void VisitHostKvDuplicateCandidates(const CacheStore& store,
 // HostCopiesBeforeDirty without materializing the full Host pool.
 class HostCopyCursor {
 public:
-    explicit HostCopyCursor(const CacheStore& store, bool disk_clean_only = false);
+    // `auto_record_taken`: when true, yielding a victim immediately records it
+    // as taken for SLRU prefix-closure parent exposure; when false, the caller
+    // must call `NotifyTaken` only for victims it actually accepts (preventing
+    // skipped multi-block members from prematurely exposing their parent).
+    HostCopyCursor(const CacheStore& store, bool disk_clean_only, bool auto_record_taken);
     ~HostCopyCursor();
     HostCopyCursor(const HostCopyCursor&) = delete;
     HostCopyCursor& operator=(const HostCopyCursor&) = delete;

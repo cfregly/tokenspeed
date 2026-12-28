@@ -1196,7 +1196,7 @@ private:
 
     // Appends `node` to the Host leaf list when it just became a Host leaf,
     // unlinks it when it just stopped being one.
-    void updateHostLeafList(Node& node, bool was_host_leaf) noexcept {
+    [[gnu::always_inline]] inline void updateHostLeafList(Node& node, bool was_host_leaf) noexcept {
         const bool is_host_leaf = isHostLeaf(node);
         if (is_host_leaf == was_host_leaf) {
             return;

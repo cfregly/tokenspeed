@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -76,7 +77,15 @@ private:
         std::int32_t lcm_block_id{0};
         std::int32_t slot_index{0};
 
-        constexpr auto operator<=>(const EvictionOrder&) const noexcept = default;
+        [[gnu::always_inline]] constexpr std::strong_ordering operator<=>(const EvictionOrder& other) const noexcept {
+            if (const auto cmp = last_access_epoch <=> other.last_access_epoch; cmp != 0) return cmp;
+            if (const auto cmp = lcm_block_id <=> other.lcm_block_id; cmp != 0) return cmp;
+            return slot_index <=> other.slot_index;
+        }
+        [[gnu::always_inline]] constexpr bool operator==(const EvictionOrder& other) const noexcept {
+            return last_access_epoch == other.last_access_epoch && lcm_block_id == other.lcm_block_id &&
+                   slot_index == other.slot_index;
+        }
     };
     static_assert(sizeof(EvictionOrder) == 16);
 
@@ -244,7 +253,13 @@ public:
         std::uint8_t slru_tier{0};
         std::uint64_t epoch{0};
 
-        constexpr auto operator<=>(const EvictionRank&) const noexcept = default;
+        [[gnu::always_inline]] constexpr std::strong_ordering operator<=>(const EvictionRank& other) const noexcept {
+            if (const auto cmp = slru_tier <=> other.slru_tier; cmp != 0) return cmp;
+            return epoch <=> other.epoch;
+        }
+        [[gnu::always_inline]] constexpr bool operator==(const EvictionRank& other) const noexcept {
+            return slru_tier == other.slru_tier && epoch == other.epoch;
+        }
     };
 
     // The part of an entry's metadata an eviction policy ranks it by. Epoch
@@ -939,13 +954,13 @@ public:
     // last owner leaves. Reading the order key does not inspect owners or
     // advance the cursor.
     std::optional<EvictionRank> PeekEvictionRank(const BlockPool& pool, EvictionCursor& cursor) const {
-        return peekEvictionRankImpl(pool, cursor, /*host_leaves_only=*/false);
+        return peekEvictionRankImpl<false>(pool, cursor);
     }
 
     // Same as PeekEvictionRank, restricted to current Host leaves when SLRU
     // leaf tracking is active on a prefix-closed Host tier.
     std::optional<EvictionRank> PeekHostLeafEvictionRank(const BlockPool& pool, EvictionCursor& cursor) const {
-        return peekEvictionRankImpl(pool, cursor, /*host_leaves_only=*/true);
+        return peekEvictionRankImpl<true>(pool, cursor);
     }
 
     std::optional<std::uint64_t> PeekEvictionEpoch(const BlockPool& pool, EvictionCursor& cursor) const {
@@ -957,11 +972,11 @@ public:
     // ranks. Seek by key: a pre-scan can extract pinned nodes, invalidating a
     // saved next iterator.
     void SeekAfterEvictionRank(const BlockPool& pool, EvictionCursor& cursor, EvictionRank rank) const {
-        seekAfterEvictionRankImpl(pool, cursor, rank, /*host_leaves_only=*/false);
+        seekAfterEvictionRankImpl<false>(pool, cursor, rank);
     }
 
     void SeekAfterHostLeafEvictionRank(const BlockPool& pool, EvictionCursor& cursor, EvictionRank rank) const {
-        seekAfterEvictionRankImpl(pool, cursor, rank, /*host_leaves_only=*/true);
+        seekAfterEvictionRankImpl<true>(pool, cursor, rank);
     }
 
     void SeekAfterEvictionEpoch(const BlockPool& pool, EvictionCursor& cursor, std::uint64_t epoch) const {
@@ -974,12 +989,12 @@ public:
     // the next call.
     bool NextEvictionRank(const BlockPool& pool, EvictionCursor& cursor, EvictionRank max_rank,
                           std::vector<EvictionCandidate>& out) const {
-        return nextEvictionRankImpl(pool, cursor, max_rank, out, /*host_leaves_only=*/false);
+        return nextEvictionRankImpl<false>(pool, cursor, max_rank, out);
     }
 
     bool NextHostLeafEvictionRank(const BlockPool& pool, EvictionCursor& cursor, EvictionRank max_rank,
                                   std::vector<EvictionCandidate>& out) const {
-        return nextEvictionRankImpl(pool, cursor, max_rank, out, /*host_leaves_only=*/true);
+        return nextEvictionRankImpl<true>(pool, cursor, max_rank, out);
     }
 
     // Appends a complete unpinned epoch (tier 0), skipping fully pinned epochs
@@ -1016,6 +1031,20 @@ public:
                                         .pinned = !peer.block_ref.unique(),
                                         .has_disk_peer = peer.disk_peer != nullptr},
         };
+    }
+
+    std::size_t NumCommonEntries(const BlockPool& source_pool) const noexcept {
+        const CacheEntries* cache_index = findCacheEntries(source_pool);
+        return cache_index == nullptr ? 0 : cache_index->common_order.size();
+    }
+
+    std::size_t NumHostLeaves(const BlockPool& pool) const noexcept {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr || cache_index->slru == nullptr || !cache_index->slru->track_host_leaves) {
+            return 0;
+        }
+        const SlruState& slru = *cache_index->slru;
+        return slru.host_leaf_order[0].size() + slru.host_leaf_order[1].size() + slru.suspended_leaf_nodes.size();
     }
 
     std::size_t NumDiskCommonEntries(const BlockPool& host_pool) const {
@@ -2036,24 +2065,31 @@ private:
 
     enum class SlruTouch : std::uint8_t { kKeepTier, kPromote, kDemoteToProbationary };
 
-    static EvictionOrderMap::const_iterator evictionBegin(const CacheEntries& ci, std::uint8_t tier,
-                                                          bool host_leaves_only) {
-        if (host_leaves_only && ci.slru != nullptr && ci.slru->track_host_leaves) {
-            return ci.slru->host_leaf_order[tier].begin();
+    template <bool HostLeavesOnly>
+    static EvictionOrderMap::const_iterator evictionBegin(const CacheEntries& ci, std::uint8_t tier) {
+        if constexpr (HostLeavesOnly) {
+            if (ci.slru != nullptr && ci.slru->track_host_leaves) {
+                return ci.slru->host_leaf_order[tier].begin();
+            }
         }
         return tier == 0 ? ci.available_order.begin() : ci.slru->protected_order.begin();
     }
-    static EvictionOrderMap::const_iterator evictionEnd(const CacheEntries& ci, std::uint8_t tier,
-                                                        bool host_leaves_only) {
-        if (host_leaves_only && ci.slru != nullptr && ci.slru->track_host_leaves) {
-            return ci.slru->host_leaf_order[tier].end();
+    template <bool HostLeavesOnly>
+    static EvictionOrderMap::const_iterator evictionEnd(const CacheEntries& ci, std::uint8_t tier) {
+        if constexpr (HostLeavesOnly) {
+            if (ci.slru != nullptr && ci.slru->track_host_leaves) {
+                return ci.slru->host_leaf_order[tier].end();
+            }
         }
         return tier == 0 ? ci.available_order.end() : ci.slru->protected_order.end();
     }
+    template <bool HostLeavesOnly>
     static EvictionOrderMap::const_iterator evictionUpperBound(const CacheEntries& ci, std::uint8_t tier,
-                                                               EvictionOrder key, bool host_leaves_only) {
-        if (host_leaves_only && ci.slru != nullptr && ci.slru->track_host_leaves) {
-            return ci.slru->host_leaf_order[tier].upper_bound(key);
+                                                               EvictionOrder key) {
+        if constexpr (HostLeavesOnly) {
+            if (ci.slru != nullptr && ci.slru->track_host_leaves) {
+                return ci.slru->host_leaf_order[tier].upper_bound(key);
+            }
         }
         return tier == 0 ? ci.available_order.upper_bound(key) : ci.slru->protected_order.upper_bound(key);
     }
@@ -2072,21 +2108,21 @@ private:
         return tier == 0 ? ci.disk_common_order.end() : ci.slru->protected_disk_common_order.end();
     }
 
-    std::optional<EvictionRank> peekEvictionRankImpl(const BlockPool& pool, EvictionCursor& cursor,
-                                                     bool host_leaves_only) const {
+    template <bool HostLeavesOnly>
+    std::optional<EvictionRank> peekEvictionRankImpl(const BlockPool& pool, EvictionCursor& cursor) const {
         if (cursor.cache_index_ == nullptr) {
             cursor.cache_index_ = findCacheEntries(pool);
             if (cursor.cache_index_ == nullptr) {
                 return std::nullopt;
             }
             cursor.tier_ = 0;
-            cursor.next_ = evictionBegin(*cursor.cache_index_, 0, host_leaves_only);
+            cursor.next_ = evictionBegin<HostLeavesOnly>(*cursor.cache_index_, 0);
         }
-        if (cursor.next_ == evictionEnd(*cursor.cache_index_, cursor.tier_, host_leaves_only)) {
+        if (cursor.next_ == evictionEnd<HostLeavesOnly>(*cursor.cache_index_, cursor.tier_)) {
             if (cursor.tier_ == 0 && cursor.cache_index_->slru != nullptr) [[unlikely]] {
                 cursor.tier_ = 1;
-                cursor.next_ = evictionBegin(*cursor.cache_index_, 1, host_leaves_only);
-                if (cursor.next_ == evictionEnd(*cursor.cache_index_, 1, host_leaves_only)) {
+                cursor.next_ = evictionBegin<HostLeavesOnly>(*cursor.cache_index_, 1);
+                if (cursor.next_ == evictionEnd<HostLeavesOnly>(*cursor.cache_index_, 1)) {
                     return std::nullopt;
                 }
             } else {
@@ -2096,8 +2132,8 @@ private:
         return EvictionRank{.slru_tier = cursor.tier_, .epoch = cursor.next_->first.last_access_epoch};
     }
 
-    void seekAfterEvictionRankImpl(const BlockPool& pool, EvictionCursor& cursor, EvictionRank rank,
-                                   bool host_leaves_only) const {
+    template <bool HostLeavesOnly>
+    void seekAfterEvictionRankImpl(const BlockPool& pool, EvictionCursor& cursor, EvictionRank rank) const {
         cursor.cache_index_ = findCacheEntries(pool);
         if (cursor.cache_index_ == nullptr) {
             return;
@@ -2109,34 +2145,35 @@ private:
         };
         if (rank.slru_tier == 0) {
             cursor.tier_ = 0;
-            cursor.next_ = evictionUpperBound(*cursor.cache_index_, 0, key, host_leaves_only);
-            if (cursor.next_ == evictionEnd(*cursor.cache_index_, 0, host_leaves_only) &&
+            cursor.next_ = evictionUpperBound<HostLeavesOnly>(*cursor.cache_index_, 0, key);
+            if (cursor.next_ == evictionEnd<HostLeavesOnly>(*cursor.cache_index_, 0) &&
                 cursor.cache_index_->slru != nullptr) {
                 cursor.tier_ = 1;
-                cursor.next_ = evictionBegin(*cursor.cache_index_, 1, host_leaves_only);
+                cursor.next_ = evictionBegin<HostLeavesOnly>(*cursor.cache_index_, 1);
             }
         } else if (cursor.cache_index_->slru != nullptr) {
             cursor.tier_ = 1;
-            cursor.next_ = evictionUpperBound(*cursor.cache_index_, 1, key, host_leaves_only);
+            cursor.next_ = evictionUpperBound<HostLeavesOnly>(*cursor.cache_index_, 1, key);
         } else {
             cursor.tier_ = 0;
-            cursor.next_ = evictionEnd(*cursor.cache_index_, 0, host_leaves_only);
+            cursor.next_ = evictionEnd<HostLeavesOnly>(*cursor.cache_index_, 0);
         }
     }
 
+    template <bool HostLeavesOnly>
     bool nextEvictionRankImpl(const BlockPool& pool, EvictionCursor& cursor, EvictionRank max_rank,
-                              std::vector<EvictionCandidate>& out, bool host_leaves_only) const {
-        const auto next_rank = peekEvictionRankImpl(pool, cursor, host_leaves_only);
+                              std::vector<EvictionCandidate>& out) const {
+        const auto next_rank = peekEvictionRankImpl<HostLeavesOnly>(pool, cursor);
         if (!next_rank || *next_rank > max_rank) {
             return false;
         }
         while (true) {
-            auto end = evictionEnd(*cursor.cache_index_, cursor.tier_, host_leaves_only);
+            auto end = evictionEnd<HostLeavesOnly>(*cursor.cache_index_, cursor.tier_);
             if (cursor.next_ == end) {
                 if (cursor.tier_ == 0 && cursor.cache_index_->slru != nullptr) [[unlikely]] {
                     cursor.tier_ = 1;
-                    cursor.next_ = evictionBegin(*cursor.cache_index_, 1, host_leaves_only);
-                    end = evictionEnd(*cursor.cache_index_, 1, host_leaves_only);
+                    cursor.next_ = evictionBegin<HostLeavesOnly>(*cursor.cache_index_, 1);
+                    end = evictionEnd<HostLeavesOnly>(*cursor.cache_index_, 1);
                 }
                 if (cursor.next_ == end) {
                     return false;

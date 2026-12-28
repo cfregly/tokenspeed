@@ -1423,8 +1423,8 @@ void DiskTransferManager::StartCleaning() {
                         if (!seen_ckpt_nodes.insert(node).second) return;
                         if (node->tail_tokens > 0 && !store.Boundaries().Tails().Contains(node->hash)) return;
 
-                        std::uint64_t state_epoch = 0;
-                        std::uint8_t state_slru_tier = 0;
+                        PrefixCacheIndex::EvictionRank state_rank{};
+                        bool has_state_rank = false;
                         std::optional<CacheBlockLocation> first_loc;
                         bool any_dirty = false;
                         bool any_uncleanable = false;
@@ -1447,8 +1447,14 @@ void DiskTransferManager::StartCleaning() {
                             if (sentry || on_disk || on_device) ++present_on_any_tier;
                             if (!sentry) continue;
                             if (!sentry->pinned) {
-                                state_epoch = std::max(state_epoch, sentry->metadata.eviction.last_access_epoch);
-                                state_slru_tier = std::max(state_slru_tier, sentry->metadata.eviction.slru_tier);
+                                const PrefixCacheIndex::EvictionRank entry_rank{
+                                    .slru_tier = use_slru ? sentry->metadata.eviction.slru_tier : std::uint8_t{0},
+                                    .epoch = sentry->metadata.eviction.last_access_epoch,
+                                };
+                                if (!has_state_rank || entry_rank > state_rank) {
+                                    state_rank = entry_rank;
+                                    has_state_rank = true;
+                                }
                                 if (!first_loc) {
                                     first_loc = sentry->location;
                                 }
@@ -1484,20 +1490,20 @@ void DiskTransferManager::StartCleaning() {
                             return;
                         }
 
-                        std::uint64_t rank_epoch = state_epoch;
+                        std::uint64_t rank_epoch = state_rank.epoch;
                         std::int32_t aged_distance = 0;
                         std::uint64_t aged_epoch = 0;
-                        if (aging.tree != nullptr && state_epoch >= aging.cutoff_epoch) {
+                        if (aging.tree != nullptr && state_rank.epoch >= aging.cutoff_epoch) {
                             aged_distance = aging.tree->AgedDistance(node->hash, CacheTier::kHost);
                             if (aged_distance != 0) {
                                 rank_epoch = aging.cutoff_epoch;
-                                aged_epoch = state_epoch;
+                                aged_epoch = state_rank.epoch;
                             }
                         }
                         hybrid_candidates.push_back(HybridCheckpointCandidate{
                             .node = node,
                             .include_state = include_state,
-                            .slru_tier = use_slru ? state_slru_tier : std::uint8_t{0},
+                            .slru_tier = state_rank.slru_tier,
                             .rank_epoch = rank_epoch,
                             .aged_distance = aged_distance,
                             .aged_epoch = aged_epoch,
@@ -1673,17 +1679,21 @@ void DiskTransferManager::StartCleaning() {
                 bool any_entry = false;
                 bool any_pinned = false;
                 bool any_dirty = false;
-                std::uint64_t newest_ep = 0;
-                std::uint8_t max_slru_tier = 0;
+                PrefixCacheIndex::EvictionRank max_rank{};
                 std::optional<CacheBlockLocation> first_loc;
                 store.ForEachBoundaryKey(
                     CacheKey{.content_hash = node->hash}, node->tail_tokens, [&](std::size_t g, const CacheKey& bkey) {
                         const auto entry = store.Groups()[g].Index().Inspect(host_pool, bkey);
                         if (!entry) return;
+                        const PrefixCacheIndex::EvictionRank entry_rank{
+                            .slru_tier = use_slru ? entry->metadata.eviction.slru_tier : std::uint8_t{0},
+                            .epoch = entry->metadata.eviction.last_access_epoch,
+                        };
+                        if (!any_entry || entry_rank > max_rank) {
+                            max_rank = entry_rank;
+                        }
                         any_entry = true;
                         if (entry->pinned) any_pinned = true;
-                        newest_ep = std::max(newest_ep, entry->metadata.eviction.last_access_epoch);
-                        max_slru_tier = std::max(max_slru_tier, entry->metadata.eviction.slru_tier);
                         if (!first_loc) {
                             first_loc = entry->location;
                         }
@@ -1694,8 +1704,8 @@ void DiskTransferManager::StartCleaning() {
                 if (!any_entry || any_pinned || !first_loc) return;
                 leaf_pq.push(LeafCandidate{
                     .is_dirty = any_dirty,
-                    .slru_tier = use_slru ? max_slru_tier : std::uint8_t{0},
-                    .epoch = newest_ep,
+                    .slru_tier = max_rank.slru_tier,
+                    .epoch = max_rank.epoch,
                     .boundary_order = use_slru ? -node->boundary_tokens : node->boundary_tokens,
                     .first_location = *first_loc,
                     .node = node,

@@ -204,7 +204,6 @@ public:
             for (const Member& m : it->members) {
                 const BoundaryTree::Node* node = groups_[m.group_id].Index().BoundaryOf(pool_, m.location);
                 if (node != nullptr && node->parent != nullptr &&
-                    !store_.Boundaries().DeviceKvPageExtendsPrefix(*node->parent) &&
                     (evicted_closed_nodes.contains(node->parent) || seeded_closed_nodes_.contains(node->parent))) {
                     parent_evicted = true;
                     break;
@@ -368,7 +367,8 @@ private:
         if (copies_initialized_) return;
         copies_initialized_ = true;
         if (tier_ == CacheTier::kHost && store_.DiskPool() != nullptr && store_.HostPool() != nullptr) {
-            copy_cursor_ = std::make_unique<HostCopyCursor>(store_);
+            copy_cursor_ = std::make_unique<HostCopyCursor>(store_, /*disk_clean_only=*/false,
+                                                            /*auto_record_taken=*/true);
             for (const auto& [group_id, location] : seeded_locations_) {
                 copy_cursor_->NotifyTaken(group_id, location);
             }
