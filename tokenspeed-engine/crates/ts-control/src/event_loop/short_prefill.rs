@@ -55,7 +55,7 @@ impl Policy {
 #[derive(Default)]
 pub(super) struct Window {
     replica_size: usize,
-    empty_any: bool,
+    empty_any_age: Option<u64>,
     early: bool,
     local: Option<Candidate>,
     // A supplemental prefill resets rounds_since_prefill. Carry the old
@@ -92,7 +92,7 @@ impl Window {
         self.local = None;
         let was_early = std::mem::take(&mut self.early);
         if age == 0 {
-            self.empty_any = false;
+            self.empty_any_age = None;
             // A normal prefill already gave every rank a fresh opportunity.
             self.until_any = (was_early && rows.iter().any(|r| r[2] > 0))
                 .then(|| delay.any_interval - previous_age % delay.any_interval - 1);
@@ -101,7 +101,14 @@ impl Window {
         self.until_any = self.until_any.and_then(|n| n.checked_sub(1));
         let offset = age % delay.any_interval;
         if offset == 0 {
-            self.empty_any = rows.iter().all(|r| r[4] == 0);
+            self.empty_any_age = rows.iter().all(|r| r[4] == 0).then_some(age);
+            return;
+        }
+        // A supplemental prefill carries the original ANY deadline through
+        // the age reset. If that deadline expires without gathered demand,
+        // treat it as an empty ANY point so the release window starts there.
+        if self.until_any == Some(0) && rows.iter().all(|r| r[4] == 0) {
+            self.empty_any_age = Some(age);
             return;
         }
         if normal_open || self.until_any.is_some() || rows.len() <= self.replica_size {
@@ -111,7 +118,9 @@ impl Window {
         if delay.single_round && offset == delay.any_interval - 1 {
             return;
         }
-        let late = self.empty_any && offset <= policy.release_window;
+        let late = self
+            .empty_any_age
+            .is_some_and(|empty_age| age.saturating_sub(empty_age) <= policy.release_window);
         if !late && age % delay.attempt_interval != 0 {
             return;
         }
@@ -290,6 +299,27 @@ mod tests {
             assert!(!w.due(&[true]));
         }
         assert!(w.early);
+    }
+
+    #[test]
+    fn release_window_starts_after_an_empty_carried_any() {
+        let mut w = Window::new(1);
+        let demand = [LANDING.to_vec(), DECODING.to_vec()];
+        let prompt = [vec![32, 1, 1, 0, 0, 0, 0], DECODING.to_vec()];
+        let idle = [DECODING.to_vec(), DECODING.to_vec()];
+        w.advance(POLICY, 3, 4, &demand, ID, false);
+        w.advance(POLICY, 4, 0, &prompt, None, true);
+        assert_eq!(w.until_any, Some(3));
+        w.advance(POLICY, 0, 1, &idle, None, false);
+        w.advance(POLICY, 1, 2, &idle, None, false);
+        w.advance(POLICY, 2, 3, &idle, None, false);
+        assert_eq!(w.empty_any_age, Some(3));
+        assert_eq!(w.until_any, Some(0));
+        w.advance(POLICY, 3, 4, &idle, None, false);
+        assert!(!w.early);
+        w.advance(POLICY, 4, 5, &demand, ID, false);
+        assert!(w.early);
+        assert!(w.permits(|| ID));
     }
 
     #[test]

@@ -4476,6 +4476,14 @@ class ServerArgs:
                 )
             if not self.mapping.has_attn_dp:
                 raise ValueError("Short prefill requires attention DP")
+            if not (
+                self.mapping.requires_forward_coordination
+                or self.kvstore_storage_backend is not None
+            ):
+                raise ValueError(
+                    "Short prefill requires attention DP with forward coordination "
+                    "or shared L3"
+                )
             if window >= intervals[1]:
                 raise ValueError(
                     "--prefill-delay-release-window must be smaller than the ANY interval"

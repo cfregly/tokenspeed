@@ -181,3 +181,28 @@ def test_short_prefill_rejects_ineffective_settings(minimum, window, dp, gate, m
             prefill_delay_min_tokens=minimum,
             prefill_delay_release_window=window,
         )
+
+
+def test_short_prefill_requires_a_dp_coordination_group_or_shared_l3():
+    with pytest.raises(ValueError, match="forward coordination or shared L3"):
+        ServerArgs(
+            model="x",
+            data_parallel_size=2,
+            moe_tp_size=1,
+            ep_size=1,
+            prefill_attempt_interval=4,
+            prefill_any_attempt_interval=8,
+            prefill_delay_min_tokens=18,
+        )
+
+    args = ServerArgs(
+        model="x",
+        data_parallel_size=2,
+        moe_tp_size=1,
+        ep_size=1,
+        kvstore_storage_backend="memory",
+        prefill_attempt_interval=4,
+        prefill_any_attempt_interval=8,
+        prefill_delay_min_tokens=18,
+    )
+    args.validate_prefill_delay()

@@ -4760,12 +4760,15 @@ fn short_prefill_rejects_invalid_settings_on_every_rank() {
 
 // Drive arrivals by scheduler turn, independently of the frontend socket and wall clock.
 fn short_prefill_script(
+    layout: Layout,
+    single_round: bool,
     min_tokens: i32,
     release_window: u64,
     len: i32,
     arrival: usize,
 ) -> Vec<PrefillRow> {
-    let mut scripts: Vec<Script> = (0..2)
+    let (_, _, engines) = layout.sizes();
+    let mut scripts: Vec<Script> = (0..engines)
         .map(|_| (0..30).map(|_| Vec::new()).collect())
         .collect();
     scripts[0][0].push(add("busy", 1, 33, 22));
@@ -4774,14 +4777,14 @@ fn short_prefill_script(
         scripts[1][6].push(add("long", 200, 40, 1));
     }
     let ranks = run_scripted(
-        Layout::Dp(2),
+        layout,
         0,
         Tiers::DeviceOnly,
         Setup {
             prefill_delay: Some(PrefillDelay {
                 attempt_interval: 4,
                 any_interval: 8,
-                single_round: true,
+                single_round,
             }),
             short_prefill: (min_tokens, release_window),
             ..Setup::default()
@@ -4797,22 +4800,82 @@ fn short_prefill_script(
 
 #[test]
 fn short_prefill_on_an_idle_replica_preserves_the_regular_deadline() {
-    for (min_tokens, len, expected) in [(0, 17, 9), (18, 17, 5), (18, 18, 9)] {
-        assert_eq!(
-            short_prefill_script(min_tokens, 0, len, 1),
-            [(expected, "short".into(), 0), (9, "long".into(), 0)]
-        );
+    for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        for single_round in [false, true] {
+            for (min_tokens, len, expected) in [(0, 17, 9), (18, 17, 5), (18, 18, 9)] {
+                assert_eq!(
+                    short_prefill_script(layout, single_round, min_tokens, 0, len, 1),
+                    [(expected, "short".into(), 0), (9, "long".into(), 0)]
+                );
+            }
+        }
     }
 }
 
 #[test]
 fn short_prefill_window_catches_a_late_arrival_after_an_empty_vote() {
-    for (window, expected) in [(0, 13), (6, 11)] {
-        assert_eq!(
-            short_prefill_script(18, window, 17, 10),
-            [(expected, "short".into(), 0)]
-        );
+    for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        for single_round in [false, true] {
+            for (window, expected) in [(0, 13), (6, 11)] {
+                assert_eq!(
+                    short_prefill_script(layout, single_round, 18, window, 17, 10),
+                    [(expected, "short".into(), 0)]
+                );
+            }
+        }
     }
+}
+
+#[test]
+fn short_prefill_release_window_starts_after_an_empty_carried_any() {
+    for layout in [Layout::Dp(2), Layout::TpDp { tp: 2, dp: 2 }] {
+        for single_round in [false, true] {
+            let prefixes = short_prefill_carried_deadline_script(layout, single_round, 6);
+            let late_turn = prefixes
+                .iter()
+                .find_map(|(turn, request, _)| (request == "late").then_some(*turn));
+            assert_eq!(
+                late_turn,
+                Some(11),
+                "{layout:?} single_round={single_round}"
+            );
+        }
+    }
+}
+
+fn short_prefill_carried_deadline_script(
+    layout: Layout,
+    single_round: bool,
+    release_window: u64,
+) -> Vec<PrefillRow> {
+    let (_, _, engines) = layout.sizes();
+    let mut scripts: Vec<Script> = (0..engines)
+        .map(|_| (0..30).map(|_| Vec::new()).collect())
+        .collect();
+    scripts[0][0].push(add("busy", 1, 33, 22));
+    scripts[1][1].push(add("first", 100, 17, 1));
+    scripts[1][6].push(add("long", 200, 40, 1));
+    scripts[1][10].push(add("late", 300, 17, 1));
+    let ranks = run_scripted(
+        layout,
+        0,
+        Tiers::DeviceOnly,
+        Setup {
+            prefill_delay: Some(PrefillDelay {
+                attempt_interval: 4,
+                any_interval: 8,
+                single_round,
+            }),
+            short_prefill: (18, release_window),
+            ..Setup::default()
+        },
+        scripts,
+        no_reaction,
+    );
+    for rank in &ranks {
+        assert_eq!(rank.outcome, Ok(()));
+    }
+    ranks[1].prefixes.clone()
 }
 
 #[tokio::test(flavor = "multi_thread")]
