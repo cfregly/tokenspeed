@@ -160,10 +160,11 @@ SharedL2Pool::Reservation SharedL2Pool::Reserve(ClientId client, std::span<const
     Reservation reservation;
     reservation.pages.resize(keys.size());
     // The rank published these keys on its Device. The ones the pool holds
-    // are refreshed, as that publication refreshes a rank's own Host copies,
-    // before pages are acquired for the others, which evicts the entries
-    // least recently used.
-    cache_.Host().TouchHostKeys(keys);
+    // are refreshed (keeping their existing SLRU tier, since duplicate cold
+    // writes are not cache hits), as that publication refreshes a rank's own
+    // Host copies, before pages are acquired for the others, which evicts the
+    // entries least recently used.
+    cache_.Host().TouchHostKeys(keys, /*promote_slru=*/false);
     std::vector<std::size_t> wanted;
     std::vector<std::uint32_t> wanted_groups;
     std::vector<std::int32_t> wanted_buckets;
@@ -221,7 +222,20 @@ void SharedL2Pool::keepHeadroom() {
     cache_.Host().AcquireHostBlocks(groups, buckets);
 }
 
-void SharedL2Pool::Commit(ClientId client, Ticket ticket, std::span<const CheckpointTree::Checkpoint> checkpoints) {
+void SharedL2Pool::Commit(ClientId client, Ticket ticket, std::span<const CheckpointTree::Checkpoint> checkpoints,
+                          std::span<const BoundaryLink> prefix_links) {
+    for (const BoundaryLink& link : prefix_links) {
+        if (link.hash.empty() || link.boundary_tokens <= 0 || link.tail_tokens < 0 ||
+            link.tail_tokens >= prefix_granularity_ ||
+            (link.boundary_tokens - link.tail_tokens) % prefix_granularity_ != 0 || link.parent_hash == link.hash) {
+            throw std::invalid_argument("a shared L2 prefix link must name a valid boundary and distinct parent");
+        }
+        const std::int32_t span = link.tail_tokens > 0 ? link.tail_tokens : prefix_granularity_;
+        const std::int32_t parent_tokens = link.boundary_tokens - span;
+        if (parent_tokens < 0 || (parent_tokens == 0) != link.parent_hash.empty()) {
+            throw std::invalid_argument("a shared L2 prefix link's parent hash must match its boundary depth");
+        }
+    }
     std::vector<CompletedPages> completed;
     std::vector<std::uint64_t> access_epochs;
     completed.reserve(checkpoints.size());
@@ -263,12 +277,12 @@ void SharedL2Pool::Commit(ClientId client, Ticket ticket, std::span<const Checkp
     }
     auto reserved = known->second.writes.extract(ticket);
     Write& write = reserved.mapped();
-    cache_.CacheWrittenHostBlocks(write.Blocks(), write.Keys(), completed, access_epochs);
+    cache_.CacheWrittenHostBlocks(write.Blocks(), write.Keys(), completed, access_epochs, prefix_links);
 }
 
 void SharedL2Pool::Touch(std::span<const CacheKey> keys) {
     validateKeys(keys);
-    cache_.Host().TouchHostKeys(keys);
+    cache_.Host().TouchHostKeys(keys, /*promote_slru=*/true);
 }
 
 void SharedL2Pool::Disconnect(ClientId client) {

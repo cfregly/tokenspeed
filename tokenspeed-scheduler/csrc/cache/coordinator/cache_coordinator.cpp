@@ -1195,15 +1195,19 @@ void CacheCoordinator::CacheCompletedBlocks(std::span<BlockTable> tables, const 
 
 void CacheCoordinator::CacheWrittenHostBlocks(std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
                                               std::span<const CompletedPages> checkpoints,
-                                              std::span<const std::uint64_t> access_epochs) {
+                                              std::span<const std::uint64_t> access_epochs,
+                                              std::span<const BoundaryLink> prefix_links) {
     _assert(blocks.size() == keys.size(), "a Host publication names a key for every block");
     _assert(checkpoints.size() == access_epochs.size(),
             "a Host publication names an access epoch for every checkpoint");
-    // Held while the blocks register under the checkpoints' nodes.
+    // Held while the blocks register under the checkpoints' and prefix links' nodes.
     std::vector<BoundaryTree::Hold> publications;
-    publications.reserve(checkpoints.size());
+    publications.reserve(checkpoints.size() + prefix_links.size());
     for (const CompletedPages& completed : checkpoints) {
         publications.push_back(store_.Boundaries().LinkPublication(completed));
+    }
+    for (const BoundaryLink& link : prefix_links) {
+        publications.push_back(store_.Boundaries().LinkBoundary(link));
     }
     for (std::size_t i = 0; i < keys.size(); ++i) {
         host_.CacheHostBlock(blocks[i], keys[i], /*inherited_metadata=*/std::nullopt);

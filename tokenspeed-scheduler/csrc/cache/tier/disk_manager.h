@@ -199,10 +199,11 @@ private:
     std::uint32_t consecutive_empty_wakeups_{0};
     std::uint32_t idle_scan_backoff_ticks_{0};
     CleaningWakeState last_empty_scan_wake_{};
-    // Epoch cursor for bounded multi-tick fallback repair scans: resumes
-    // strictly after this epoch on the next probe until wrap-around so newer
-    // repairable ancestors behind thousands of clean entries are never starved.
-    std::optional<std::uint64_t> repair_scan_resume_epoch_;
+    // Eviction-rank cursor for bounded multi-tick fallback repair scans:
+    // resumes strictly after this (slru_tier, epoch) rank on the next probe
+    // until wrap-around so newer repairable ancestors (including Protected
+    // SLRU entries) behind thousands of clean entries are never starved.
+    std::optional<PrefixCacheIndex::EvictionRank> repair_scan_resume_rank_;
     std::uint64_t idle_scan_skips_{0};
     std::uint64_t dropped_cleanings_{0};
 };

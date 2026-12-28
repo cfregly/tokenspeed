@@ -45,7 +45,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use tokio::runtime::Runtime;
 use ts_scheduler::{
-    SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpView, StorageKeyView,
+    SharedL2AnswerView, SharedL2CheckpointView, SharedL2LookupView, SharedL2OpView,
+    SharedL2PrefixLinkView, StorageKeyView,
 };
 use ts_wire::{
     msgpack::{Decoder, Encoder},
@@ -78,14 +79,24 @@ pub fn read_field<T>(
     name: &'static str,
     decode: impl FnOnce(&mut Decoder<'_>) -> ts_wire::Result<T>,
 ) -> ts_wire::Result<T> {
+    read_optional_field(payload, name, decode)?.ok_or(ts_wire::Error::MissingField(name))
+}
+
+/// Read the field `name` of the msgpack map `payload` when present; `None`
+/// when the map omits it.
+pub fn read_optional_field<T>(
+    payload: &[Bytes],
+    name: &'static str,
+    decode: impl FnOnce(&mut Decoder<'_>) -> ts_wire::Result<T>,
+) -> ts_wire::Result<Option<T>> {
     let mut decoder = Decoder::new(payload);
     for _ in 0..decoder.map_len()? {
         if decoder.str()? == name {
-            return decode(&mut decoder);
+            return decode(&mut decoder).map(Some);
         }
         decoder.skip()?;
     }
-    Err(ts_wire::Error::MissingField(name))
+    Ok(None)
 }
 
 fn encode_key(encoder: &mut Encoder, key: &StorageKeyView) {
@@ -160,6 +171,24 @@ pub fn decode_lookups(decoder: &mut Decoder<'_>) -> ts_wire::Result<Vec<SharedL2
                 prefix_hashes: Vec::decode(decoder)?,
                 tokens: decode_tokens(decoder)?,
                 max_tokens: i32::decode(decoder)?,
+            })
+        })
+        .collect()
+}
+
+/// A commit's prefix links, `[[hash, parent_hash, boundary_tokens, tail_tokens]]`,
+/// as the owner reads them.
+pub fn decode_prefix_links(
+    decoder: &mut Decoder<'_>,
+) -> ts_wire::Result<Vec<SharedL2PrefixLinkView>> {
+    (0..decoder.array_len()?)
+        .map(|_| {
+            expect_array_len(decoder, 4, "a prefix link")?;
+            Ok(SharedL2PrefixLinkView {
+                hash: String::decode(decoder)?,
+                parent_hash: String::decode(decoder)?,
+                boundary_tokens: i32::decode(decoder)?,
+                tail_tokens: i32::decode(decoder)?,
             })
         })
         .collect()
@@ -472,15 +501,16 @@ impl OwnerConnection {
         Ok((ticket != 0).then_some((ticket, pages)))
     }
 
-    /// Commit the pages reserved under `ticket`, with the checkpoints among
-    /// them. The owner rejects a ticket under which the rank reserves
-    /// nothing.
+    /// Commit the pages reserved under `ticket`, with the checkpoints and
+    /// prefix links among them. The owner rejects a ticket under which the
+    /// rank reserves nothing.
     pub fn commit(
         &mut self,
         ticket: u64,
         checkpoints: &[SharedL2CheckpointView],
+        prefix_links: &[SharedL2PrefixLinkView],
     ) -> Result<(), PoolError> {
-        self.request("commit", 2, |encoder| {
+        self.request("commit", 3, |encoder| {
             encoder.str("ticket");
             ticket.encode(encoder);
             encoder.str("checkpoints");
@@ -494,6 +524,15 @@ impl OwnerConnection {
                     .then(|| (checkpoint.tail_tokens, checkpoint.tail_hash.clone()))
                     .encode(encoder);
                 checkpoint.access_epoch.encode(encoder);
+            }
+            encoder.str("prefix_links");
+            encoder.array_len(prefix_links.len());
+            for link in prefix_links {
+                encoder.array_len(4);
+                link.hash.encode(encoder);
+                link.parent_hash.encode(encoder);
+                link.boundary_tokens.encode(encoder);
+                link.tail_tokens.encode(encoder);
             }
         })
         .map(drop)
@@ -560,10 +599,24 @@ mod tests {
                 // A checkpoint that ends on a page.
                 SharedL2CheckpointView {
                     tokens: PROMPT[..4].to_vec(),
-                    prefix_hashes,
+                    prefix_hashes: prefix_hashes.clone(),
                     tail_tokens: 0,
                     tail_hash: String::new(),
                     access_epoch: u64::MAX,
+                },
+            ],
+            prefix_links: vec![
+                SharedL2PrefixLinkView {
+                    hash: prefix_hashes[0].clone(),
+                    parent_hash: String::new(),
+                    boundary_tokens: 2,
+                    tail_tokens: 0,
+                },
+                SharedL2PrefixLinkView {
+                    hash: prefix_hashes[1].clone(),
+                    parent_hash: prefix_hashes[0].clone(),
+                    boundary_tokens: 4,
+                    tail_tokens: 0,
                 },
             ],
         }
@@ -657,7 +710,9 @@ mod tests {
             connection.reserve(&write).unwrap(),
             Some((12, vec![4, -1, 8]))
         );
-        connection.commit(12, &write.checkpoints).unwrap();
+        connection
+            .commit(12, &write.checkpoints, &write.prefix_links)
+            .unwrap();
         connection.release(41).unwrap();
         connection.touch(&write.keys[..2]).unwrap();
         connection.ping().unwrap();
@@ -765,7 +820,9 @@ mod tests {
             connection.reserve(&write).unwrap(),
             Some((12, vec![4, -1, 8]))
         );
-        connection.commit(12, &write.checkpoints).unwrap();
+        connection
+            .commit(12, &write.checkpoints, &write.prefix_links)
+            .unwrap();
         connection.touch(&write.keys[..2]).unwrap();
         assert_eq!(
             connection.release(41).unwrap_err().0,
@@ -803,6 +860,10 @@ mod tests {
         assert_eq!(
             read_field(&requests[2], "checkpoints", decode_checkpoints).unwrap(),
             write.checkpoints
+        );
+        assert_eq!(
+            read_field(&requests[2], "prefix_links", decode_prefix_links).unwrap(),
+            write.prefix_links
         );
         assert_eq!(
             read_field(&requests[3], "keys", decode_keys).unwrap(),

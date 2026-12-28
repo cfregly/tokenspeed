@@ -1197,6 +1197,7 @@ class ServerArgs:
             )
 
     def validate_prefix_cache_eviction(self) -> None:
+        """Validate prefix-cache eviction flags and tier prerequisites."""
         watermark = self.kv_cache_proactive_eviction_watermark
         fraction = self.kv_cache_proactive_eviction_fraction
         if (watermark is None) != (fraction is None):
@@ -1247,11 +1248,19 @@ class ServerArgs:
                 raise ValueError(
                     "prefix-cache-gds-prefill-cost requires the gds policy"
                 )
-            if (
-                self.prefix_cache_evict_policy == "slru"
-                and not self.enable_prefix_caching
-            ):
-                raise ValueError("slru requires prefix caching")
+            if self.prefix_cache_evict_policy == "slru":
+                if not self.enable_prefix_caching:
+                    raise ValueError("slru requires prefix caching")
+                if self.shared_l2_config is not None:
+                    raise ValueError(
+                        "slru cannot be set on a --shared-l2-config rank; "
+                        "pass --prefix-cache-evict-policy slru to the shared L2 "
+                        "owner (python -m tokenspeed.runtime.cache.shared_l2 owner)"
+                    )
+                if self.disable_kvstore:
+                    raise ValueError(
+                        "slru requires a local Host L2 cache (unset --disable-kvstore)"
+                    )
             return
         if not self.enable_prefix_caching:
             raise ValueError("gds requires prefix caching")
@@ -3628,17 +3637,6 @@ class ServerArgs:
                     "--kvstore-huffman-config requires single-rank local L2 with prefix caching, "
                     "kernel IO, LRU and write_back, without Disk or peer sharing"
                 )
-        if (
-            self.prefix_cache_evict_policy == "slru"
-            and self.disaggregation_mode != "encode"
-        ):
-            if not self.enable_prefix_caching:
-                raise ValueError("slru requires prefix caching")
-            if not self.has_host_tier:
-                raise ValueError(
-                    "slru requires a Host L2 cache (unset --disable-kvstore or "
-                    "configure --shared-l2-config)"
-                )
         # The yield belongs to the prefill scheduler, which never retracts; a
         # decode server takes the flag as a no-op, so a PD launcher may pass
         # it to both roles.
@@ -4250,11 +4248,6 @@ class ServerArgs:
     def validate(self):
         # Disaggregation resolution can disable caching (the encode role).
         self.validate_prefix_cache_eviction()
-        if self.prefix_cache_evict_policy == "slru" and not self.has_host_tier:
-            raise ValueError(
-                "slru requires a Host L2 cache (unset --disable-kvstore or "
-                "configure --shared-l2-config)"
-            )
         self.validate_engram_group()
         self.validate_decode_extra_slots()
         self.validate_allreduce_quantization()
@@ -4939,9 +4932,11 @@ class ServerArgs:
             choices=("lru", "slru", "gds"),
             default=ServerArgs.prefix_cache_evict_policy,
             help="Prefix-cache retention policy. SLRU applies 2-tier "
-            "probationary/protected eviction to Host L2 (requiring prefix "
-            "caching and a Host L2 tier) while keeping Device L1 LRU. GDS "
-            "jointly manages Device and Host retention and requires State "
+            "probationary/protected eviction to a local Host L2 cache "
+            "(requiring prefix caching and --enable-kvstore; for a shared "
+            "L2 pool, pass --prefix-cache-evict-policy slru to the shared L2 "
+            "owner instead of the engine rank) while keeping Device L1 LRU. "
+            "GDS jointly manages Device and Host retention and requires State "
             "cache groups, prefix caching and explicit prefill cost D E. "
             "Disk keeps its existing replacement policy.",
         )

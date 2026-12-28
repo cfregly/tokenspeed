@@ -724,13 +724,24 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def_ro("buckets", &tokenspeed::SharedL2WriteOperation::buckets)
         .def_ro("device_blocks", &tokenspeed::SharedL2WriteOperation::device_blocks)
         // [(tokens, prefix_hashes, tail, access_epoch)], as SharedL2Pool.commit takes them.
-        .def_prop_ro("checkpoints", [](const tokenspeed::SharedL2WriteOperation& op) {
-            nb::list checkpoints;
-            for (const tokenspeed::CheckpointTree::Checkpoint& checkpoint : op.checkpoints) {
-                checkpoints.append(nb::make_tuple(SharedL2TokenBytes(checkpoint.tokens), checkpoint.prefix_hashes,
-                                                  SharedL2Tail(checkpoint.tail), checkpoint.access_epoch));
+        .def_prop_ro(
+            "checkpoints",
+            [](const tokenspeed::SharedL2WriteOperation& op) {
+                nb::list checkpoints;
+                for (const tokenspeed::CheckpointTree::Checkpoint& checkpoint : op.checkpoints) {
+                    checkpoints.append(nb::make_tuple(SharedL2TokenBytes(checkpoint.tokens), checkpoint.prefix_hashes,
+                                                      SharedL2Tail(checkpoint.tail), checkpoint.access_epoch));
+                }
+                return checkpoints;
+            })
+        // [(hash, parent_hash, boundary_tokens, tail_tokens)], as SharedL2Pool.commit takes them.
+        .def_prop_ro("prefix_links", [](const tokenspeed::SharedL2WriteOperation& op) {
+            nb::list links;
+            for (const tokenspeed::BoundaryLink& link : op.prefix_links) {
+                links.append(nb::make_tuple(link.hash.ToString(), link.parent_hash.ToString(), link.boundary_tokens,
+                                            link.tail_tokens));
             }
-            return checkpoints;
+            return links;
         });
     nb::class_<tokenspeed::SharedL2ReleaseOperation>(cache, "SharedL2ReleaseOp")
         .def_ro("ticket", &tokenspeed::SharedL2ReleaseOperation::ticket);
@@ -1300,7 +1311,8 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
         .def(
             "commit",
             [](SharedL2Pool& pool, std::uint64_t client, std::uint64_t ticket,
-               const std::vector<SharedL2CheckpointTuple>& checkpoints) {
+               const std::vector<SharedL2CheckpointTuple>& checkpoints,
+               const std::vector<std::tuple<std::string, std::string, std::int32_t, std::int32_t>>& prefix_links) {
                 std::vector<tokenspeed::CheckpointTree::Checkpoint> converted;
                 converted.reserve(checkpoints.size());
                 for (const auto& [tokens, prefix_hashes, tail, access_epoch] : checkpoints) {
@@ -1309,9 +1321,20 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                                          .tail = SharedL2Tail(tail),
                                          .access_epoch = access_epoch});
                 }
-                pool.Commit(client, ticket, converted);
+                std::vector<tokenspeed::BoundaryLink> converted_links;
+                converted_links.reserve(prefix_links.size());
+                for (const auto& [hash, parent_hash, boundary_tokens, tail_tokens] : prefix_links) {
+                    converted_links.push_back(tokenspeed::BoundaryLink{
+                        .hash = tokenspeed::ContentHash{hash},
+                        .parent_hash = tokenspeed::ContentHash{parent_hash},
+                        .boundary_tokens = boundary_tokens,
+                        .tail_tokens = tail_tokens,
+                    });
+                }
+                pool.Commit(client, ticket, converted, converted_links);
             },
-            nb::arg("client"), nb::arg("ticket"), nb::arg("checkpoints"))
+            nb::arg("client"), nb::arg("ticket"), nb::arg("checkpoints"),
+            nb::arg("prefix_links") = std::vector<std::tuple<std::string, std::string, std::int32_t, std::int32_t>>{})
         .def(
             "touch",
             [](SharedL2Pool& pool, const std::vector<SharedL2KeyTuple>& keys) { pool.Touch(SharedL2Keys(keys)); },

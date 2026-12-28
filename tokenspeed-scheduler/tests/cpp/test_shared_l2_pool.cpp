@@ -139,7 +139,7 @@ void Write(SharedL2Pool& pool, SharedL2Pool::ClientId client, const std::vector<
     ASSERT_TRUE(AllGranted(reservation));
     std::vector<CheckpointTree::Checkpoint> checkpoints;
     if (checkpoint) checkpoints.push_back(std::move(*checkpoint));
-    pool.Commit(client, reservation.ticket, checkpoints);
+    pool.Commit(client, reservation.ticket, checkpoints, {});
 }
 
 bool HoldsAll(const SharedL2Pool& pool, const std::vector<CacheKey>& keys) {
@@ -272,7 +272,7 @@ TEST(SharedL2Pool, PinnedPagesAreNotEvictedUntilReleased) {
     const SharedL2Pool::Reservation crowded = Reserve(pool, 1, second_keys);
     EXPECT_EQ(std::ranges::count(crowded.pages, SharedL2Pool::kNoPlacement), 1);
     EXPECT_TRUE(HoldsAll(pool, first.Keys({kState})));
-    pool.Commit(1, crowded.ticket, {});
+    pool.Commit(1, crowded.ticket, {}, {});
 
     pool.Release(2, hit.ticket);
     const auto refused = std::ranges::find(crowded.pages, SharedL2Pool::kNoPlacement) - crowded.pages.begin();
@@ -298,7 +298,7 @@ TEST(SharedL2Pool, EachBlockIsWrittenOnce) {
     EXPECT_EQ(pool.GetStats().reserved_blocks, 0u);
     const SharedL2Pool::Reservation second = Reserve(pool, 2, keys);
     EXPECT_TRUE(AllGranted(second));
-    pool.Commit(2, second.ticket, std::vector{prompt.Checkpoint(1)});
+    pool.Commit(2, second.ticket, std::vector{prompt.Checkpoint(1)}, {});
     EXPECT_TRUE(HoldsAll(pool, keys));
     EXPECT_EQ(Reserve(pool, 1, keys).ticket, 0u);
 
@@ -327,7 +327,7 @@ TEST(SharedL2Pool, ADisconnectedClientLeavesNothingHeld) {
     EXPECT_EQ(stats.reserved_blocks, 0u);
     EXPECT_EQ(stats.open_lookups, 0u);
     // Its late commit finds nothing reserved; another client writes the keys.
-    EXPECT_THROW(pool.Commit(2, reservation.ticket, std::vector{second.Checkpoint(1)}), std::invalid_argument);
+    EXPECT_THROW(pool.Commit(2, reservation.ticket, std::vector{second.Checkpoint(1)}, {}), std::invalid_argument);
     EXPECT_TRUE(HoldsNone(pool, second.Keys({kState})));
     EXPECT_NE(Reserve(pool, 3, second.Keys({kState})).ticket, 0u);
     pool.Disconnect(3);
@@ -459,7 +459,7 @@ TEST(SharedL2Pool, AClearWaitsForHeldPagesThenEmptiesThePool) {
     EXPECT_EQ(pool.Lookup(2, prompt.Prefix()).num_tokens, 0);
     EXPECT_EQ(pool.GetStats().empty_lcm_blocks, 8);
     EXPECT_EQ(pool.GetStats().checkpoints, 0u);
-    EXPECT_THROW(pool.Commit(2, reservation.ticket, {}), std::invalid_argument);
+    EXPECT_THROW(pool.Commit(2, reservation.ticket, {}, {}), std::invalid_argument);
 }
 
 TEST(SharedL2Pool, ATouchedEntryOutlivesAnOlderUntouchedOne) {
@@ -497,7 +497,7 @@ TEST(SharedL2Pool, AReservationKeepsTheKeysItAnswersHeld) {
     EXPECT_EQ(reservation.pages[1], SharedL2Pool::kHostCached);
     ASSERT_GE(reservation.pages[2], 1);
     EXPECT_TRUE(HoldsAll(pool, prompt.Keys({})));
-    pool.Commit(2, reservation.ticket, std::vector{prompt.Checkpoint(1)});
+    pool.Commit(2, reservation.ticket, std::vector{prompt.Checkpoint(1)}, {});
     const SharedL2Pool::Hit hit = pool.Lookup(3, prompt.Prefix());
     EXPECT_EQ(hit.num_tokens, 8);
     pool.Release(3, hit.ticket);
@@ -575,9 +575,9 @@ TEST(SharedL2Pool, MisusedCallsAreRefusedBeforeAnythingChanges) {
     // Tokens that do not cover the pages and the tail.
     CheckpointTree::Checkpoint short_tokens = prompt.Checkpoint(1);
     short_tokens.tokens.pop_back();
-    EXPECT_THROW(pool.Commit(1, reservation.ticket, std::vector{short_tokens}), std::invalid_argument);
+    EXPECT_THROW(pool.Commit(1, reservation.ticket, std::vector{short_tokens}, {}), std::invalid_argument);
     EXPECT_EQ(pool.GetStats().reserved_blocks, keys.size());
-    pool.Commit(1, reservation.ticket, std::vector{prompt.Checkpoint(1)});
+    pool.Commit(1, reservation.ticket, std::vector{prompt.Checkpoint(1)}, {});
 
     const std::vector<CacheKey> unknown_group{CacheKey{.group_id = 2, .content_hash = prompt.End()}};
     EXPECT_THROW(Reserve(pool, 1, unknown_group), std::invalid_argument);
@@ -775,7 +775,7 @@ TEST(SharedL2Pool, EvictsAsARanksOwnHostTierGivenTheSameSequence) {
                         const Prompt point{std::move(tokens)};
                         const SharedL2Pool::Reservation reservation = Reserve(pool, 1, StateKeys(point));
                         ASSERT_TRUE(AllGranted(reservation));
-                        pool.Commit(1, reservation.ticket, std::vector{point.Checkpoint(++request)});
+                        pool.Commit(1, reservation.ticket, std::vector{point.Checkpoint(++request)}, {});
                         local.Publish(point);
                         turns.push_back(published.size());
                         published.push_back(point);
@@ -799,7 +799,7 @@ TEST(SharedL2Pool, EvictsAsARanksOwnHostTierGivenTheSameSequence) {
                     } else if (action == 9) {
                         const std::vector<CacheKey> keys = StateKeys(published[turns[random() % turns.size()]]);
                         pool.Touch(keys);
-                        local.cache.Host().TouchHostKeys(keys);
+                        local.cache.Host().TouchHostKeys(keys, /*promote_slru=*/true);
                     } else {
                         // A request computes a published turn again and offers its
                         // checkpoint again: held, it is refreshed; evicted
@@ -809,7 +809,7 @@ TEST(SharedL2Pool, EvictsAsARanksOwnHostTierGivenTheSameSequence) {
                         ASSERT_EQ(reservation.ticket == 0, local.HoldsAll(point));
                         if (reservation.ticket != 0) {
                             ASSERT_TRUE(AllGranted(reservation));
-                            pool.Commit(1, reservation.ticket, std::vector{point.Checkpoint(++request)});
+                            pool.Commit(1, reservation.ticket, std::vector{point.Checkpoint(++request)}, {});
                         }
                         reoffers_held += reservation.ticket == 0 ? 1 : 0;
                         local.Publish(point);

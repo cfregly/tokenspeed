@@ -848,6 +848,15 @@ SharedL2OpView to_rust(const tokenspeed::SharedL2WriteOperation& op) {
             .access_epoch = checkpoint.access_epoch,
         });
     }
+    view.prefix_links.reserve(op.prefix_links.size());
+    for (const tokenspeed::BoundaryLink& link : op.prefix_links) {
+        view.prefix_links.push_back(SharedL2PrefixLinkView{
+            .hash = rust::String(link.hash.ToString()),
+            .parent_hash = rust::String(link.parent_hash.ToString()),
+            .boundary_tokens = link.boundary_tokens,
+            .tail_tokens = link.tail_tokens,
+        });
+    }
     return view;
 }
 
@@ -1281,7 +1290,8 @@ SharedL2ReservationView shared_l2_pool_reserve(tokenspeed::SharedL2Pool& pool, s
 }
 
 void shared_l2_pool_commit(tokenspeed::SharedL2Pool& pool, std::uint64_t client, std::uint64_t ticket,
-                           rust::Slice<const SharedL2CheckpointView> checkpoints) {
+                           rust::Slice<const SharedL2CheckpointView> checkpoints,
+                           rust::Slice<const SharedL2PrefixLinkView> prefix_links) {
     std::vector<tokenspeed::CheckpointTree::Checkpoint> converted;
     converted.reserve(checkpoints.size());
     for (const SharedL2CheckpointView& checkpoint : checkpoints) {
@@ -1290,7 +1300,17 @@ void shared_l2_pool_commit(tokenspeed::SharedL2Pool& pool, std::uint64_t client,
                              .tail = to_tail(checkpoint.tail_tokens, checkpoint.tail_hash),
                              .access_epoch = checkpoint.access_epoch});
     }
-    pool.Commit(client, ticket, converted);
+    std::vector<tokenspeed::BoundaryLink> converted_links;
+    converted_links.reserve(prefix_links.size());
+    for (const SharedL2PrefixLinkView& link : prefix_links) {
+        converted_links.push_back(tokenspeed::BoundaryLink{
+            .hash = tokenspeed::ContentHash{std::string(link.hash)},
+            .parent_hash = tokenspeed::ContentHash{std::string(link.parent_hash)},
+            .boundary_tokens = link.boundary_tokens,
+            .tail_tokens = link.tail_tokens,
+        });
+    }
+    pool.Commit(client, ticket, converted, converted_links);
 }
 
 void shared_l2_pool_touch(tokenspeed::SharedL2Pool& pool, rust::Slice<const StorageKeyView> keys) {

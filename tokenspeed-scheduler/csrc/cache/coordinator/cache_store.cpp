@@ -567,6 +567,13 @@ void CacheStore::configureHostSlru() {
         return;
     }
     const std::int64_t num_parents = host_pool_->NumLcmBlocks();
+    if (HasPrefixClosedGroups()) {
+        boundary_tree_.SetHostLeafObserver([this](const BoundaryTree::Node& node, bool is_host_leaf) {
+            ForEachClosedBoundaryKey(node, [&](std::size_t g, const CacheKey& key) {
+                groups_[g].Index().OnHostLeafStatusChanged(*host_pool_, key, is_host_leaf);
+            });
+        });
+    }
     if (slru_pool_budget_.cached_groups.size() == 1) {
         const std::size_t g = slru_pool_budget_.cached_groups[0];
         const std::int64_t total_blocks = num_parents * std::int64_t{host_pool_->Packing(groups_[g].Id())};
@@ -622,7 +629,7 @@ bool CacheStore::reserveHostSlruProtected(std::size_t group_index, std::uint64_t
         std::optional<std::size_t> victim_group;
         std::uint64_t oldest_epoch = 0;
         for (const std::size_t g : slru_pool_budget_.cached_groups) {
-            if (const auto epoch = groups_[g].Index().PeekOldestProtectedEpoch(*host_pool_)) {
+            if (const auto epoch = groups_[g].Index().OldestEvictableProtectedEpoch(*host_pool_)) {
                 if (!victim_group || *epoch < oldest_epoch) {
                     victim_group = g;
                     oldest_epoch = *epoch;

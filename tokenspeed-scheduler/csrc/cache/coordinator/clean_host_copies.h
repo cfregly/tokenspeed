@@ -31,8 +31,11 @@
 
 namespace tokenspeed {
 struct HostCopyVictim {
-    std::uint64_t epoch;
+    std::uint64_t epoch{0};
     std::vector<std::pair<std::uint32_t, CacheBlockLocation>> members;
+    std::uint8_t slru_tier{0};
+    // Deepest logical block first (-logical_block_index) under Host SLRU; 0 under LRU.
+    std::int32_t position_rank{0};
 };
 
 struct HostKvDuplicateCandidate {
@@ -62,6 +65,9 @@ public:
     HostCopyCursor& operator=(HostCopyCursor&&) noexcept;
 
     std::optional<HostCopyVictim> Next();
+    // Marks a Host entry already taken by the caller (e.g., seeded victims) so
+    // SLRU prefix-closure tracking exposes newly childless Disk-clean parents.
+    void NotifyTaken(std::uint32_t group_id, CacheBlockLocation location);
 
 private:
     struct State;

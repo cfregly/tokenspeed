@@ -403,7 +403,8 @@ impl WriteWorker {
                     ))
                 })?;
         }
-        self.owner.commit(ticket, &write.checkpoints)
+        self.owner
+            .commit(ticket, &write.checkpoints, &write.prefix_links)
     }
 }
 

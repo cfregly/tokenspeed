@@ -119,7 +119,8 @@ public:
     // on its rank: checkpoints one request published are no step
     // apart in the retention ranking (CheckpointTree). Throws, with no
     // change, for a ticket under which the client reserves nothing.
-    void Commit(ClientId client, Ticket ticket, std::span<const CheckpointTree::Checkpoint> checkpoints);
+    void Commit(ClientId client, Ticket ticket, std::span<const CheckpointTree::Checkpoint> checkpoints,
+                std::span<const BoundaryLink> prefix_links);
     void Touch(std::span<const CacheKey> keys);
     // Ends everything the client holds. The pool keeps no list of clients: a
     // call under this id afterwards starts it anew, so the service in front

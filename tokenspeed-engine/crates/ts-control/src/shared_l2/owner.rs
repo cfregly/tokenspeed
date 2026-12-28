@@ -63,7 +63,7 @@
 //!   page is free, -3 another reservation writes it).
 //! * `commit`: `client`, `ticket`, `checkpoints` `[[tokens, prefix_hashes,
 //!   tail, access_epoch]]` (`tokens` are a checkpoint's token ids, not a
-//!   count).
+//!   count), `prefix_links` `[[hash, parent_hash, boundary_tokens, tail_tokens]]`.
 //! * `touch`: `client`, `keys`.
 //! * `clear` -> `cleared`; `stats` -> `stats`, `providers`, `num_clients`.
 //!
@@ -346,6 +346,8 @@ impl Owner {
                 client,
                 wire::read_field(request, "ticket", u64::decode)?,
                 &wire::read_field(request, "checkpoints", wire::decode_checkpoints)?,
+                &wire::read_optional_field(request, "prefix_links", wire::decode_prefix_links)?
+                    .unwrap_or_default(),
             )?,
             "touch" => pool.touch(&wire::read_field(request, "keys", wire::decode_keys)?)?,
             _ => return Err(format!("unknown shared L2 request '{op}'").into()),

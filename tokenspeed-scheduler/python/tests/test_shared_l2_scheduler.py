@@ -131,7 +131,7 @@ class Runtime:
         ticket, pages = self.pool.reserve(self.client, op.keys, op.buckets)
         # Ticket 0 reserves nothing: there is nothing to commit.
         if ticket != 0:
-            self.pool.commit(self.client, ticket, op.checkpoints)
+            self.pool.commit(self.client, ticket, op.checkpoints, op.prefix_links)
         return ticket, pages
 
     def plan(self, s, *, lookup=True):

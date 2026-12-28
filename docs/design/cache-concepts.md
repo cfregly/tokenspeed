@@ -2084,24 +2084,33 @@ Its responsibilities:
   planner ranks dirty Host-only partial-page checkpoints before other dirty
   Host-only entries. Both classes keep their existing retention and access
   order. A tail can resume only a prompt that shares its partial page.
-  With `--prefix-cache-evict-policy slru`, Host L2 (both local `HostCache`
-  and `SharedL2Pool`, across write-through and write-back) uses scan-resistant
-  2-tier Segmented LRU while Device L1 and Disk keep pure LRU. Newly written
-  Host L2 entries enter the Probationary tier (`slru_tier = 0`); a subsequent
-  cache hit (`AcquireMatched`, `PinHostPrefix`, `TouchHostKeys`, or a Device
-  hit refreshing its Host copy) promotes the entry to Protected
-  (`slru_tier = 1`), stored inside existing `CacheEntry` and
-  `EvictionMetadata` padding and bit 31 of `EvictionOrder`'s non-negative slot
-  index for zero extra memory per entry. Protected occupancy is capped at 75%
-  of Host L2 capacity (normalized by LCM-parent fraction across cached groups
-  sharing the pool): when a promotion would exceed the cap, the oldest
-  Protected entry (peeling prefix chains leaf-to-root on equal epochs) demotes
-  back to Probationary at the tier's newest epoch so finished sessions age out
-  smoothly without instant eviction. Eviction sweeps Probationary entries in
-  LRU order first (breaking equal-epoch ties by deepest logical block first so
-  1-shot tails leave before prefix roots) before touching Protected entries,
-  preserving strict prefix-tree leaf closure on both segment and block
-  placement plans.
+  With `--prefix-cache-evict-policy slru`, Host L2 (local `HostCache`, or
+  `SharedL2Pool` when configured on the shared L2 owner; engine ranks joined
+  with `--shared-l2-config` reject rank-only `slru`) uses scan-resistant
+  2-tier Segmented LRU across write-through and write-back while Device L1 and
+  Disk keep pure LRU. Newly written Host L2 entries enter the Probationary
+  tier (`slru_tier = 0`). A subsequent cache hit (`AcquireMatched`,
+  `PinHostPrefix`, `TouchHostKeys(..., promote_slru=true)`, or a Device hit
+  refreshing its Host copy) promotes the entry to Protected (`slru_tier = 1`);
+  publication refreshes such as `SharedL2Pool::Reserve` keep the existing
+  tier. The tier bit lives inside existing `CacheEntry` and `EvictionMetadata`
+  padding, and Protected orders and closed-group leaf indices live in an
+  optional per-tier `SlruState` that is null under LRU, keeping per-entry
+  memory and the LRU hot path unchanged.
+
+  Protected occupancy is capped at 75% of Host L2 capacity (normalized by
+  LCM-parent fraction across cached groups sharing the pool). When a promotion
+  would exceed the cap, the oldest Protected entry (deepest logical block first
+  in O(log N)) demotes back to Probationary at the tier's newest epoch so
+  finished sessions age out smoothly without instant eviction.
+
+  Eviction (on segment placement, block placement, Disk-clean Host copies, and
+  Disk cleaning and repair scans) sweeps Probationary entries in LRU order
+  first—breaking equal-epoch ties by deepest logical block first so 1-shot
+  tails leave before prefix roots—before touching Protected entries. Strict
+  prefix-tree leaf closure holds across both local and shared L2 writes
+  (shared L2 writes carry explicit boundary parent links independent of State
+  checkpoints) in O(log N) per evicted leaf.
   No group has a reserved capacity; every freed parent returns to the shared
   pool and can serve either State or history demand.
   Host segment planning uses the same lower bound on removals as Device

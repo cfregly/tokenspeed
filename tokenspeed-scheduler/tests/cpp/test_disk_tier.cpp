@@ -3540,7 +3540,7 @@ TEST(DiskTierTest, LruCleaningSelectsLeastRecentlyUsedNotAckOrder) {
     const auto cold = cache.OnHostOnly(Prompt(4, 2));  // second by arrival
     const auto mid = cache.OnHostOnly(Prompt(5, 3));   // pushes free to 3 < 4
     // Refresh `hot` on Host so `cold` becomes the LRU-oldest dirty branch.
-    cache.coordinator.Host().TouchHostKeys(hot);
+    cache.coordinator.Host().TouchHostKeys(hot, /*promote_slru=*/true);
     // Queueing `hot` before `cold` must not override LRU order or enqueue notifications.
     cache.disks.QueueCleaning(hot);
     cache.disks.QueueCleaning(cold);
@@ -3724,7 +3724,7 @@ TEST(DiskTierTest, LruCleaningSkipsSupersededStateAndResumesAfterUse) {
         EXPECT_FALSE(cache.coordinator.Disk().ContainsDiskCachedBlock(keys.back()));
         EXPECT_EQ(cache.coordinator.Host().NumPinnedHostCachedBlocks(), 0);
         EXPECT_EQ(cache.disks.NumOperations(), 0u);
-        cache.coordinator.Host().TouchHostKeys(keys);
+        cache.coordinator.Host().TouchHostKeys(keys, /*promote_slru=*/true);
         cache.disks.StartCleaning();
         const auto retry = cache.disks.TakeCommands();
         ASSERT_EQ(retry.size(), 1u);
@@ -4102,7 +4102,7 @@ TEST(DiskTierTest, LruHybridCleaningMatchesHostSegmentStateEpochOrder) {
     const auto branch_c = cache.OnHostOnly(Prompt(1, 3));  // pushes empty to 0 < 2
     // Refresh ONLY State_A so KV_A is older than KV_B, while State_B is older
     // than State_A: `planHostSegments` evicts B before A, so cleaning must too.
-    cache.coordinator.Host().TouchHostKeys(std::span{branch_a}.last(1));
+    cache.coordinator.Host().TouchHostKeys(std::span{branch_a}.last(1), /*promote_slru=*/true);
 
     cache.disks.StartCleaning();
     const auto writes = cache.disks.TakeCommands();
@@ -4932,7 +4932,7 @@ TEST(DiskTierTest, CleaningBacksOffUnderUnadmittedChurnAndWakesOnQualifyingEvent
         EXPECT_TRUE(cache.disks.TakeCommands().empty());
         EXPECT_EQ(cache.disks.IdleScanSkips(), 1u);
 
-        cache.coordinator.Host().TouchHostKeys(keys);
+        cache.coordinator.Host().TouchHostKeys(keys, /*promote_slru=*/true);
         const std::uint64_t skips_before = cache.disks.IdleScanSkips();
         cache.disks.StartCleaning();
         EXPECT_EQ(cache.disks.IdleScanSkips(), skips_before);
@@ -5468,6 +5468,70 @@ TEST(DiskTierTest, LruCleaningRepairFallbackDoesNotStarveBehindOlderEntries) {
         }
         EXPECT_TRUE(repaired) << "dirty ancestor in tail of straddling epoch must not be skipped on resume";
     }
+    // SLRU repair scan crossing Probationary -> Protected boundary:
+    // place 18,000 non-repairable Probationary KV blocks + 18,000 non-repairable
+    // Protected KV blocks ahead of a dirty Protected ancestor needed by a
+    // Disk-only checkpoint. Resuming by full EvictionRank (slru_tier, epoch)
+    // must advance across the tier boundary and repair the Protected ancestor
+    // instead of cycling inside Probationary.
+    {
+        DiskConfig limits = Limits();
+        limits.min_clean_tokens = 2 * kGrain;
+        limits.require_reuse_for_cleaning = true;
+        limits.max_host_blocks = 256;
+        limits.max_write_host_blocks = 256;
+        limits.max_blocks_per_operation = 64;
+        constexpr int kProbPrompts = 900;  // 900 * 20 = 18,000 Probationary KV blocks
+        constexpr int kProtPrompts = 900;  // 900 * 20 = 18,000 Protected KV blocks
+        // Host capacity must leave 75% Protected cap > 18,000 KV blocks + repair ancestor.
+        const std::int32_t kv_parents = ((kProbPrompts + kProtPrompts) * 20 + 31) / 32;
+        const std::int32_t state_parents = kProbPrompts + kProtPrompts;
+        const std::int32_t host_parents = kv_parents + state_parents + 64;
+        DiskTierCache cache(specs, /*disk_parents=*/64, limits, host_parents);
+        cache.coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        // Populate 18,000 Protected KV entries (older epochs) + 18,000 Probationary
+        // KV entries (newer epochs, so epoch-only resume would jump back into them).
+        for (int i = 0; i < kProtPrompts; ++i) {
+            const auto keys = cache.OnHostOnly(Prompt(20, 300000 + i));
+            cache.coordinator.Host().TouchHostKeys(std::span{keys}.first(20), /*promote_slru=*/true);
+        }
+        // Repairable dirty ancestor promoted into Protected AFTER the 18,000
+        // Protected entries above, so reaching it requires resuming inside tier 1.
+        const auto repair_chain = cache.OnHostOnly(Prompt(2, 970000));  // P0, P1, State1
+        cache.coordinator.Host().TouchHostKeys(std::span{repair_chain}.first(1), /*promote_slru=*/true);
+        ASSERT_EQ(
+            cache.coordinator.GroupPrefixIndex(0).Inspect(cache.host, repair_chain[0])->metadata.eviction.slru_tier,
+            1u);
+        const std::array<CacheKey, 2> tip_keys{repair_chain[1], repair_chain[2]};
+        CopyToDisk(cache, tip_keys);
+        cache.EvictFromHost(tip_keys);
+
+        for (int i = 0; i < kProbPrompts; ++i) {
+            cache.OnHostOnly(Prompt(20, 400000 + i));
+        }
+
+        std::int32_t filler_seed = 980000;
+        while (cache.host.NumEmptyLcmBlocks() > 0) {
+            cache.OnHostOnly(Prompt(1, filler_seed++));
+        }
+        ASSERT_FALSE(cache.coordinator.Host().CleanReserveStatus(/*target_parents=*/8).meets_target);
+
+        // Scan 1 (tick 0) covers 16,384 Probationary entries (backoff 8);
+        // Scan 2 (tick 9) crosses into Protected (backoff 16);
+        // Scan 3 (tick 26) reaches and repairs the Protected ancestor.
+        bool repaired = false;
+        for (int tick = 0; tick < 40 && !repaired; ++tick) {
+            cache.disks.StartCleaning();
+            const auto writes = cache.disks.TakeCommands();
+            if (!writes.empty()) {
+                ASSERT_EQ(writes.size(), 1u);
+                cache.disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+                repaired = cache.coordinator.Disk().ContainsDiskCachedBlock(repair_chain[0]);
+            }
+        }
+        EXPECT_TRUE(repaired) << "SLRU repair scan must resume by full EvictionRank across Probationary -> Protected";
+    }
 }
 
 TEST(DiskTierTest, AcquireHostLandingLargeDiskCleanPoolBenchmark) {
@@ -5640,7 +5704,7 @@ TEST(DiskTierTest, HostCopyCursorMatchesEagerReferenceAcrossAllStages) {
     const auto multi_ep_keys = cache.OnHostOnly(Prompt(1, 103));
     ASSERT_EQ(multi_ep_keys.size(), 3u);
     CopyToDisk(cache, multi_ep_keys);
-    cache.coordinator.Host().TouchHostKeys(std::span{multi_ep_keys}.subspan(2, 1));
+    cache.coordinator.Host().TouchHostKeys(std::span{multi_ep_keys}.subspan(2, 1), /*promote_slru=*/true);
 
     // Multi-State prompt where only State group 1 is on Disk and State group 2
     // is unpinned Host-only -> neither State sibling may be emitted as Disk-clean.

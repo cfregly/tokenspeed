@@ -50,6 +50,17 @@
 
 namespace tokenspeed {
 
+// Explicit parent link for a boundary hash (e.g. a checkpoint-free shared L2
+// KV write where the owner does not receive a full CheckpointTree::Checkpoint).
+struct BoundaryLink {
+    ContentHash hash;
+    ContentHash parent_hash;  // empty for page 0 (root) or a page-0 tail
+    std::int32_t boundary_tokens{0};
+    std::int32_t tail_tokens{0};
+
+    bool operator==(const BoundaryLink&) const = default;
+};
+
 // The tree of published prefix boundaries, shared by every tier: one node per
 // content hash some tier indexes or an eviction write-back is bringing to the
 // Host, linked to the chain hash of the page before it (a tail to its prior;
@@ -544,6 +555,10 @@ public:
     using DiskGdsObserver = std::function<void(const Node&, bool state_removed)>;
     void SetDiskGdsObserver(DiskGdsObserver observer) { disk_gds_observer_ = std::move(observer); }
     bool HasDiskGdsObserver() const noexcept { return static_cast<bool>(disk_gds_observer_); }
+    // Observer notified whenever a node enters or leaves the Host leaf set
+    // (`OnHost() && children_on_host == 0`). Empty when Host SLRU is disabled.
+    using HostLeafObserver = std::function<void(const Node&, bool is_host_leaf)>;
+    void SetHostLeafObserver(HostLeafObserver observer) { host_leaf_observer_ = std::move(observer); }
     const Node* FirstDiskOrphan() const noexcept { return first_disk_orphan_; }
     // Nodes and holds point at the tree, and nodes and the index at each
     // other's storage: a copy or a move would leave them pointing at the
@@ -608,6 +623,41 @@ public:
         }
         _assert(deepest != nullptr, "a publication links at least one boundary");
         return acquire(*deepest, Hold::Kind::kPublication, kDevice, /*state=*/false, /*closed=*/false);
+    }
+
+    // Links one boundary to its known parent (or marks it as a root boundary at
+    // page 0) before its Host entries register, returning a publication hold on
+    // the node. Used for checkpoint-free shared L2 KV commits so Host SLRU can
+    // maintain strict prefix-tree closure without State checkpoints.
+    Hold LinkBoundary(const BoundaryLink& link) {
+        _assert(!link.hash.empty() && link.boundary_tokens > 0, "a boundary link names a positive boundary");
+        _assert(link.tail_tokens >= 0 && link.tail_tokens < config_.prefix_granularity,
+                "a boundary link's tail lies strictly inside a prefix page");
+        _assert((link.boundary_tokens - link.tail_tokens) % config_.prefix_granularity == 0,
+                "a boundary link's full prefix is a multiple of prefix_granularity");
+        _assert(link.parent_hash != link.hash, "a boundary link cannot be its own parent");
+        const std::int32_t span = link.tail_tokens > 0 ? link.tail_tokens : config_.prefix_granularity;
+        const std::int32_t parent_tokens = link.boundary_tokens - span;
+        _assert(parent_tokens >= 0, "a boundary link's parent boundary must be non-negative");
+        Node* existing = Find(link.hash);
+        Node* parent = nullptr;
+        if (parent_tokens > 0 && (existing == nullptr || existing->parent == nullptr)) {
+            _assert(!link.parent_hash.empty(), "a non-root boundary link requires a parent hash");
+            parent = Find(link.parent_hash);
+            if (parent != nullptr && existing != nullptr) {
+                // Reject any malformed link that would turn an existing ancestor into a child.
+                for (const Node* anc = parent; anc != nullptr; anc = anc->parent) {
+                    if (anc == existing) {
+                        parent = nullptr;
+                        break;
+                    }
+                }
+            } else if (parent == nullptr) {
+                parent = &findOrAdd(link.parent_hash, /*parent=*/nullptr, parent_tokens, /*tail_tokens=*/0);
+            }
+        }
+        Node& node = findOrAdd(link.hash, parent, link.boundary_tokens, link.tail_tokens);
+        return acquire(node, Hold::Kind::kPublication, kDevice, /*state=*/false, /*closed=*/false);
     }
 
     // A hint for dropping `hold`, a hold on this tree's node of `hash`: the
@@ -1155,12 +1205,21 @@ private:
             node.prev_host_leaf = last_host_leaf_;
             (last_host_leaf_ != nullptr ? last_host_leaf_->next_host_leaf : first_host_leaf_) = &node;
             last_host_leaf_ = &node;
-            return;
+        } else {
+            (node.prev_host_leaf != nullptr ? node.prev_host_leaf->next_host_leaf : first_host_leaf_) =
+                node.next_host_leaf;
+            (node.next_host_leaf != nullptr ? node.next_host_leaf->prev_host_leaf : last_host_leaf_) =
+                node.prev_host_leaf;
+            node.prev_host_leaf = nullptr;
+            node.next_host_leaf = nullptr;
         }
-        (node.prev_host_leaf != nullptr ? node.prev_host_leaf->next_host_leaf : first_host_leaf_) = node.next_host_leaf;
-        (node.next_host_leaf != nullptr ? node.next_host_leaf->prev_host_leaf : last_host_leaf_) = node.prev_host_leaf;
-        node.prev_host_leaf = nullptr;
-        node.next_host_leaf = nullptr;
+        if (host_leaf_observer_) [[unlikely]] {
+            notifyHostLeafObserver(node, is_host_leaf);
+        }
+    }
+
+    [[gnu::noinline]] void notifyHostLeafObserver(const Node& node, bool is_host_leaf) const noexcept {
+        host_leaf_observer_(node, is_host_leaf);
     }
 
     void updateDiskOrphanList(Node& node, bool was_disk_orphan) noexcept {
@@ -1393,6 +1452,7 @@ private:
     CheckpointTree* checkpoints_;
     LowerTierEntriesObserver lower_tier_entries_observer_;
     DiskGdsObserver disk_gds_observer_;
+    HostLeafObserver host_leaf_observer_;
     bool gds_enabled_{false};
     bool invalidating_disk_entries_{false};
     bool track_routes_{false};

@@ -123,6 +123,11 @@ void SchedulerConfig::Validate() const {
         if (disable_prefix_cache) {
             throw std::invalid_argument("Scheduler: slru requires prefix caching");
         }
+        if (shared_l2_config.has_value()) {
+            throw std::invalid_argument(
+                "Scheduler: slru cannot be set on a shared L2 client rank; "
+                "configure --prefix-cache-evict-policy slru on the shared L2 owner instead");
+        }
         if (!HasHostCache()) {
             throw std::invalid_argument("Scheduler: slru requires a Host L2 cache");
         }

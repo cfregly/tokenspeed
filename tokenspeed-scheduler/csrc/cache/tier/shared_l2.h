@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "cache/core/cache_types.h"
+#include "cache/prefix/boundary_tree.h"
 #include "cache/prefix/checkpoint_tree.h"
 
 namespace tokenspeed {
@@ -95,6 +96,9 @@ struct SharedL2WriteOperation {
     // Each State checkpoint among the blocks, which the
     // pool's owner records with the checkpoint's State block.
     std::vector<CheckpointTree::Checkpoint> checkpoints;
+    // Parent links for the write's boundary hashes (independent of State
+    // checkpoints) so the owner links pure-KV prefix chains before eviction.
+    std::vector<BoundaryLink> prefix_links;
 
     bool operator==(const SharedL2WriteOperation&) const = default;
 };

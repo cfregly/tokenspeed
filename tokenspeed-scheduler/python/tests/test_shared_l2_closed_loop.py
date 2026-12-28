@@ -219,7 +219,7 @@ class _Rank(closed_loop._Loop):
                     self.shared.granted += 1
             # Ticket 0 reserves nothing: there is nothing to commit.
             if ticket != 0:
-                self.pool.commit(self.client, ticket, op.checkpoints)
+                self.pool.commit(self.client, ticket, op.checkpoints, op.prefix_links)
             events.add_event(ts.Cache.SharedL2WriteDone(op.op_id))
         if writes:
             self.real.advance(events)

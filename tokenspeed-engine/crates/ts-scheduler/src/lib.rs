@@ -934,6 +934,19 @@ mod ffi {
         access_epoch: u64,
     }
 
+    /// Parent link for one boundary hash in a pool write (`BoundaryLink`).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct SharedL2PrefixLinkView {
+        /// Boundary content hash.
+        hash: String,
+        /// Parent boundary hash; empty for page 0 (root) or a page-0 tail.
+        parent_hash: String,
+        /// Token count ending at this boundary.
+        boundary_tokens: i32,
+        /// Partial tail tokens inside the page; 0 for full pages.
+        tail_tokens: i32,
+    }
+
     /// The kind of a plan's shared L2 op.
     #[derive(Debug)]
     enum SharedL2OpKind {
@@ -962,6 +975,8 @@ mod ffi {
         device_blocks: Vec<i32>,
         /// The checkpoints among a write's blocks.
         checkpoints: Vec<SharedL2CheckpointView>,
+        /// Parent links for the write's boundary hashes.
+        prefix_links: Vec<SharedL2PrefixLinkView>,
     }
 
     /// What a pool reservation granted (`SharedL2Pool::Reservation`).
@@ -1174,6 +1189,7 @@ mod ffi {
             client: u64,
             ticket: u64,
             checkpoints: &[SharedL2CheckpointView],
+            prefix_links: &[SharedL2PrefixLinkView],
         ) -> Result<()>;
         fn shared_l2_pool_touch(
             pool: Pin<&mut SharedL2Pool>,
@@ -1208,9 +1224,9 @@ pub use ffi::{
     PeerLookupView, PeerPageView, PeerStatsView, PeerTier, PrefillGateProbe, PrefixHitView,
     RequestSpec, SchedulerAbortView, SchedulerSizes, SharedL2AnswerView, SharedL2CheckpointView,
     SharedL2LookupView, SharedL2OpKind, SharedL2OpView, SharedL2PoolStatsView,
-    SharedL2ProxyBlockView, SharedL2ReservationView, StorageCancellationView, StorageDoneView,
-    StorageKeyView, StorageOpKind, StorageOpView, StorageStatsView, StorageTickView,
-    TransferBatchView,
+    SharedL2PrefixLinkView, SharedL2ProxyBlockView, SharedL2ReservationView,
+    StorageCancellationView, StorageDoneView, StorageKeyView, StorageOpKind, StorageOpView,
+    StorageStatsView, StorageTickView, TransferBatchView,
 };
 
 fn record_cache_observation(
@@ -1826,8 +1842,9 @@ impl SharedL2Pool {
         client: u64,
         ticket: u64,
         checkpoints: &[SharedL2CheckpointView],
+        prefix_links: &[SharedL2PrefixLinkView],
     ) -> Result<(), cxx::Exception> {
-        ffi::shared_l2_pool_commit(self.pinned(), client, ticket, checkpoints)
+        ffi::shared_l2_pool_commit(self.pinned(), client, ticket, checkpoints, prefix_links)
     }
 
     /// Refresh the pool's copies of `keys`: a rank used its own.

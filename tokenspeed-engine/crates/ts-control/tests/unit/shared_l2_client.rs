@@ -251,6 +251,7 @@ fn write(op_id: u32, prompt: &[i32]) -> SharedL2OpView {
             tail_hash,
             access_epoch: 7,
         }],
+        prefix_links: Vec::new(),
     }
 }
 
@@ -263,6 +264,7 @@ fn notice(kind: SharedL2OpKind, ticket: u64, keys: Vec<StorageKeyView>) -> Share
         buckets: Vec::new(),
         device_blocks: Vec::new(),
         checkpoints: Vec::new(),
+        prefix_links: Vec::new(),
     }
 }
 

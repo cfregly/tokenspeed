@@ -48,6 +48,9 @@
 
 namespace tokenspeed {
 
+struct BlockPlacementDemand;
+class ShadowOccupancy;
+
 class HostCache {
 public:
     // write_back_evictions: the Host write-back policy (CacheCoordinator).
@@ -218,10 +221,12 @@ public:
     void CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
                         std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata);
     void CacheHostTail(const ContentHash& prior, const TailPublication& tail);
-    // Refreshes the Host entries of `keys` as a Device hit on them does; a
-    // key the Host does not hold is skipped. For the owner of a shared L2
-    // pool (SharedL2Pool), whose ranks' Device hits reach it as keys.
-    void TouchHostKeys(std::span<const CacheKey> keys);
+    // Refreshes the Host entries of `keys`; a key the Host does not hold is
+    // skipped. `promote_slru` distinguishes genuine hit notifications
+    // (SharedL2Pool::Touch, which promote Probationary entries to Protected
+    // under SLRU) from publication refreshes (SharedL2Pool::Reserve, which keep
+    // each entry's existing SLRU tier).
+    void TouchHostKeys(std::span<const CacheKey> keys, bool promote_slru);
     // A rank whose Host tier is a proxy of a shared L2 pool (SharedL2Proxy)
     // mirrors the pool's pinned pages as Host entries and gives each up once
     // nothing on the rank holds it.
@@ -278,6 +283,14 @@ private:
     // segment step reuses.
     HostPlacementPlan planHostSegments(std::span<const std::uint32_t> group_ids, std::span<const std::int32_t> buckets,
                                        std::span<const HostSegmentRows> segments) const;
+    // O(K log N) lazy Host-leaf segment planner for pure-KV Host SLRU: streams
+    // leaves directly from SlruState::host_leaf_order instead of scanning every
+    // Host leaf in BoundaryTree::FirstHostLeaf().
+    HostPlacementPlan planPureKvSlruHostSegments(std::span<const std::uint32_t> group_ids,
+                                                 std::span<const std::int32_t> buckets,
+                                                 std::span<const HostSegmentRows> segments,
+                                                 std::vector<BlockPlacementDemand>& block_demands,
+                                                 ShadowOccupancy& shadow, std::int64_t removals_until_fit) const;
     // Carries out a plan of planHostSegments or planHostBoundaries: evicts its
     // victims, then the rows of the segments it places take the room they
     // leave. The rows of the later segments hold empty references.
@@ -294,6 +307,8 @@ private:
                                          std::span<const std::int32_t> buckets, bool allow_logical_loss, bool whole);
     bool belongsToEndedSession(const StoreCandidate& candidate) const;
     void queueCachedBlocksForStore(std::span<const std::string> content_hashes, bool state_only);
+    [[gnu::noinline]] void resolveSlruLogicalBlockIndex(const CacheKey& key, BoundaryTree::Node*& node,
+                                                        std::int32_t& logical_block_index);
 
     CacheStore& store_;
     CacheEvictor& evictor_;

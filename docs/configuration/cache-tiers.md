@@ -74,6 +74,12 @@ State checkpoints before other dirty Host-only entries during segment
 placement. This favors page-aligned resume points over exact tails. By
 default both use the same Host retention order.
 
+For local Host L2 caches (`--enable-kvstore`, both pure-KV and hybrid models),
+`--prefix-cache-evict-policy slru` enables scan-resistant 2-tier Segmented LRU
+on Host L2 while keeping Device L1 and Disk LRU. For a shared L2 pool
+(`--shared-l2-config`), set `--prefix-cache-evict-policy slru` on the shared
+L2 owner process instead of the engine ranks.
+
 For hybrid models, `--prefix-cache-evict-policy gds` with explicit
 `--prefix-cache-gds-prefill-cost D E` coordinates Device and Host logical
 retention. It requires prefix caching after role resolution; the vision-only
@@ -517,6 +523,12 @@ owner, then the providers, then the engines.
   | `--client-timeout-s S` | A rank silent for `S` seconds loses its pins and reservations, and the owner answers its next request with an error, which stops the rank's engine. A rank pings the owner whenever it has had no release or touch to send for 5 seconds; a ping fails after at most the rank's `request_timeout_ms`, and the engine's loop reads the failure at the head of its next round (an idle rank runs a round about every 10 ms). A running rank that cannot reach the owner therefore stops about 5 seconds plus its `request_timeout_ms` after the owner last heard it: keep `S` well above that, so that it stops before the owner drops its pins, and well above any pause a rank process can take (the frozen rank under [Known limits](#known-limits)). |
   | `--checkpoint-retention-requests R` | `--checkpoint-retention-requests` of the scheduler, counted over the lookups of every rank together, hit or miss. One prompt can count twice if the owner handles both a provisional lookup during a forward and its admission refresh. Each counts even on a miss or if the rank later discards the reply. A Device-only hit that requires no owner lookup does not count. A rank's own default is 16 x its batch size; for the pool use about 16 x the sum of the ranks' batch sizes. `0` ranks every entry by its own last use. |
   | `--checkpoint-retention-leaf-distance D` | As the scheduler's option of that name. |
+
+  Optional owner flags:
+
+  | Flag | Meaning |
+  | --- | --- |
+  | `--prefix-cache-evict-policy {lru,slru}` | Host L2 eviction policy for the shared pool (default `lru`). Set this on the owner; engine ranks joined with `--shared-l2-config` refuse `--prefix-cache-evict-policy slru`. |
 
 * `provider --owner-address ADDRESS --hostname HOST --device-name NICS --bytes B`: one
   or more per node, each a process hosting `B` bytes of pool memory registered

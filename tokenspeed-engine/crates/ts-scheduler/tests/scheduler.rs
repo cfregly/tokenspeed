@@ -2576,7 +2576,7 @@ fn a_pool_python_built_is_written_and_read_from_rust() {
     // Another client gets no page for a block that is being written.
     let second = pool.reserve(2, &keys, &[0; 4]).unwrap();
     assert_eq!((second.ticket, second.pages), (0, vec![-3; 4]));
-    pool.commit(1, reservation.ticket, &[pool_prompt_checkpoint()])
+    pool.commit(1, reservation.ticket, &[pool_prompt_checkpoint()], &[])
         .unwrap();
     let stats = pool.stats();
     assert_eq!(
@@ -2643,7 +2643,7 @@ fn a_pool_refuses_what_is_not_its_own_as_an_error() {
     // its pages and tail exactly: one that ends on a page has no tail.
     let reservation = pool.reserve(1, &pool_prompt_keys(), &[0; 4]).unwrap();
     let error = pool
-        .commit(2, reservation.ticket, &[pool_prompt_checkpoint()])
+        .commit(2, reservation.ticket, &[pool_prompt_checkpoint()], &[])
         .unwrap_err();
     assert!(error.what().contains("reserves nothing"), "{error}");
     let tailless = SharedL2CheckpointView {
@@ -2651,7 +2651,9 @@ fn a_pool_refuses_what_is_not_its_own_as_an_error() {
         tail_hash: String::new(),
         ..pool_prompt_checkpoint()
     };
-    let error = pool.commit(1, reservation.ticket, &[tailless]).unwrap_err();
+    let error = pool
+        .commit(1, reservation.ticket, &[tailless], &[])
+        .unwrap_err();
     assert!(error.what().contains("cover its pages and tail"), "{error}");
     assert_eq!(pool.stats().reserved_blocks, 4);
 
@@ -2659,7 +2661,7 @@ fn a_pool_refuses_what_is_not_its_own_as_an_error() {
     pool.disconnect(1);
     assert_eq!(pool.stats().reserved_blocks, 0);
     let error = pool
-        .commit(1, reservation.ticket, &[pool_prompt_checkpoint()])
+        .commit(1, reservation.ticket, &[pool_prompt_checkpoint()], &[])
         .unwrap_err();
     assert!(error.what().contains("reserves nothing"), "{error}");
 }

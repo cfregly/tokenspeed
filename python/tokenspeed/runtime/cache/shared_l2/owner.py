@@ -90,6 +90,5 @@ def make_shared_l2_pool(
     scheduler_config.checkpoint_retention_leaf_distance = (
         checkpoint_retention_leaf_distance
     )
-    if eviction_policy != "lru":
-        scheduler_config.prefix_cache_evict_policy = eviction_policy
+    scheduler_config.prefix_cache_evict_policy = eviction_policy
     return ts.SharedL2Pool(scheduler_config, num_lcm_blocks, headroom_lcm_blocks)

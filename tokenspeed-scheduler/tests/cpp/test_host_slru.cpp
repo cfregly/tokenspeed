@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -33,10 +34,12 @@
 #include <vector>
 
 #include "cache/coordinator/cache_coordinator.h"
+#include "cache/coordinator/clean_host_copies.h"
 #include "cache/coordinator/eviction_policy.h"
 #include "cache/core/block_pool.h"
 #include "cache/prefix/prefix_hasher.h"
 #include "cache/prefix/prefix_index.h"
+#include "cache/tier/disk_manager.h"
 #include "cache/tier/shared_l2_pool.h"
 #include "cache/tier/transfer_manager.h"
 #include "cache_test_access.h"
@@ -231,6 +234,13 @@ TEST(SlruConfigValidation, AcceptsPureKvWithHostAndRejectsInvalidCombinations) {
         cfg.host_store_hold_max_plans.reset();
         cfg.host_store_hold_max_blocks.reset();
         cfg.evict_host_tail_checkpoints_first = true;
+        EXPECT_THROW(cfg.Validate(), std::invalid_argument);
+    }
+    // Rejects shared_l2_config on a client rank (SLRU must be set on the owner).
+    {
+        SchedulerConfig cfg = BasePureKvConfig();
+        cfg.prefix_cache_evict_policy = "slru";
+        cfg.shared_l2_config = SharedL2Config{.max_writes_in_flight = 4, .max_keys_per_write = 64};
         EXPECT_THROW(cfg.Validate(), std::invalid_argument);
     }
     // Rejects SharedL2Pool with GDS, accepts SLRU.
@@ -653,12 +663,12 @@ TEST(SlruHostCache, MultiGroupSharedHostPoolRespectsPoolWide75PercentCap) {
                coordinator.GroupPrefixIndex(1).SlruProtectedCount(host_pool) * 2;
     };
     for (const CacheKey& key : g0_keys) {
-        coordinator.Host().TouchHostKeys(std::span{&key, 1});
+        coordinator.Host().TouchHostKeys(std::span{&key, 1}, /*promote_slru=*/true);
         EXPECT_LE(protected_weight(), 12);
     }
     EXPECT_EQ(protected_weight(), 8);
     for (const CacheKey& key : g1_keys) {
-        coordinator.Host().TouchHostKeys(std::span{&key, 1});
+        coordinator.Host().TouchHostKeys(std::span{&key, 1}, /*promote_slru=*/true);
         EXPECT_LE(protected_weight(), 12);
     }
     // Promoting all 4 group-1 blocks (weight 8) alongside group-0 (weight 8) must
@@ -727,7 +737,7 @@ TEST(SlruSimulation, MultiTurnAgenticRootsSurviveContinuousOneShotTailScanWriteT
     constexpr int kScanRequests = 40;
     constexpr int kScanPages = 4;
 
-    const auto run_policy = [&](PrefixCacheEvictionConfig policy) {
+    const auto run_policy = [&](const PrefixCacheEvictionConfig& policy) {
         const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
             .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
         BlockPool device_pool(kDeviceBlocks, {1});
@@ -810,7 +820,7 @@ TEST(SlruSimulation, MultiTurnAgenticRootsSurviveContinuousOneShotTailScanWriteB
     constexpr int kScanRequests = 40;
     constexpr int kScanPages = 4;
 
-    const auto run_policy = [&](PrefixCacheEvictionConfig policy) {
+    const auto run_policy = [&](const PrefixCacheEvictionConfig& policy) {
         const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
             .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
         BlockPool device_pool(kDeviceBlocks, {1});
@@ -907,17 +917,28 @@ TEST(SlruSimulation, SharedL2PoolRetainsActiveSessionRootsUnderOneShotScan) {
     constexpr int kScanRequests = 40;
     constexpr int kScanPages = 4;
 
-    const auto run_policy = [&](PrefixCacheEvictionConfig policy) {
+    const auto run_policy = [&](const PrefixCacheEvictionConfig& policy) {
         const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
             .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
         SharedL2Pool pool(specs, kPageTokens, {1}, kPoolBlocks, /*headroom_lcm_blocks=*/0,
                           /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0, policy);
 
-        const auto write_keys = [&](SharedL2Pool::ClientId client, const std::vector<CacheKey>& keys) {
+        const auto write_keys = [&](SharedL2Pool::ClientId client, std::span<const std::string> hashes) {
+            const std::vector<CacheKey> keys = FullKeys(hashes);
             const std::vector<std::int32_t> buckets(keys.size(), 0);
+            std::vector<BoundaryLink> links;
+            links.reserve(hashes.size());
+            for (std::size_t i = 0; i < hashes.size(); ++i) {
+                links.push_back(BoundaryLink{
+                    .hash = ContentHash{hashes[i]},
+                    .parent_hash = i == 0 ? ContentHash{} : ContentHash{hashes[i - 1]},
+                    .boundary_tokens = static_cast<std::int32_t>(i + 1) * kPageTokens,
+                    .tail_tokens = 0,
+                });
+            }
             const SharedL2Pool::Reservation res = pool.Reserve(client, keys, buckets);
             if (res.ticket != 0) {
-                pool.Commit(client, res.ticket, {});
+                pool.Commit(client, res.ticket, {}, links);
             }
         };
 
@@ -931,7 +952,7 @@ TEST(SlruSimulation, SharedL2PoolRetainsActiveSessionRootsUnderOneShotScan) {
 
         // Turn 1: write all 8 session roots (enter Probationary).
         for (int s = 0; s < kNumSessions; ++s) {
-            write_keys(/*client=*/1, FullKeys(session_hashes[s]));
+            write_keys(/*client=*/1, session_hashes[s]);
         }
         // Turn 2: half promoted via SharedL2Pool::Lookup (PinHostPrefix),
         // half promoted via SharedL2Pool::Touch (TouchHostKeys from Device hits).
@@ -954,7 +975,7 @@ TEST(SlruSimulation, SharedL2PoolRetainsActiveSessionRootsUnderOneShotScan) {
         // Continuous 1-shot scan (160 blocks = 2.5x pool capacity).
         for (int r = 0; r < kScanRequests; ++r) {
             const auto scan_hashes = HashPages(TokenRun(kScanPages * kPageTokens, 800000 + 1000 * r));
-            write_keys(/*client=*/1, FullKeys(scan_hashes));
+            write_keys(/*client=*/1, scan_hashes);
         }
 
         // Turn 3: check surviving active session roots via Lookup.
@@ -993,6 +1014,757 @@ TEST(SlruSimulation, SharedL2PoolRetainsActiveSessionRootsUnderOneShotScan) {
     EXPECT_EQ(lru_sessions, 0);
     EXPECT_EQ(slru_pages, kNumSessions * kRootPages);
     EXPECT_EQ(slru_sessions, kNumSessions);
+}
+
+TEST(SlruPrefixIndex, ScatteredLongProtectedChainDemotesDeepestFirstInLogN) {
+    // Place a 2,000-page chain in scrambled physical slots (non-monotonic
+    // block locations) and promote every page at the same epoch. Demoting the
+    // chain must peel deepest logical_block_index first in O(N log N) total
+    // without walking parent->child chains on each demotion.
+    constexpr std::int32_t kChainLen = 2000;
+    BlockPool pool(kChainLen, {1});
+    PrefixCacheIndex index(kFullGroup);
+    index.EnableSlru(pool, /*protected_capacity=*/kChainLen);
+
+    std::vector<CacheBlockRef> raw_blocks;
+    raw_blocks.reserve(kChainLen);
+    for (std::int32_t i = 0; i < kChainLen; ++i) {
+        raw_blocks.push_back(pool.AcquireBlock(kFullGroup));
+    }
+    // Scramble physical slot assignment across logical indices.
+    std::vector<std::int32_t> perm(kChainLen);
+    std::iota(perm.begin(), perm.end(), 0);
+    for (std::int32_t i = 0; i < kChainLen; ++i) {
+        std::swap(perm[static_cast<std::size_t>(i)], perm[static_cast<std::size_t>((i * 7919 + 104729) % kChainLen)]);
+    }
+    std::vector<CacheKey> keys;
+    keys.reserve(kChainLen);
+    for (std::int32_t i = 0; i < kChainLen; ++i) {
+        CacheKey key = KeyOf("scattered_" + std::to_string(i));
+        CacheBlockRef blk = std::move(raw_blocks[static_cast<std::size_t>(perm[static_cast<std::size_t>(i)])]);
+        index.Register(pool, blk, key, /*access_epoch=*/10, /*logical_block_index=*/i, CacheBoundaryKind::kEndpoint,
+                       nullptr, nullptr);
+        index.TouchExisting(pool, std::span{&key, 1}, std::span{&blk, 1}, /*access_epoch=*/10, nullptr,
+                            /*promote_slru=*/true);
+        keys.push_back(std::move(key));
+    }
+    ASSERT_EQ(index.SlruProtectedCount(pool), kChainLen);
+
+    const auto start = std::chrono::steady_clock::now();
+    for (std::int32_t i = 0; i < kChainLen; ++i) {
+        const std::int32_t expected_idx = kChainLen - 1 - i;
+        ASSERT_TRUE(index.DemoteOldestProtected(pool, /*refresh_epoch=*/100 + static_cast<std::uint64_t>(i)));
+        EXPECT_EQ(index.Inspect(pool, keys[static_cast<std::size_t>(expected_idx)])->metadata.eviction.slru_tier, 0u);
+    }
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    EXPECT_EQ(index.SlruProtectedCount(pool), 0);
+    // O(N log N) takes ~1-5 ms even under unoptimized debug/sanitizer builds;
+    // quadratic chain walking would take hundreds of ms.
+    EXPECT_LT(elapsed_ms, 500) << "Protected demotion took " << elapsed_ms << " ms for " << kChainLen << " pages";
+}
+
+TEST(SlruHostCache, RepeatedSingleBlockWriteThroughEvictionsOnLongChainStayLinear) {
+    // Write a 500-page Probationary chain with strictly ascending epochs
+    // (1..500), then issue 500 consecutive 1-block AcquireHostBlocks calls.
+    // Maintaining closed-group Host leaves directly must keep every single
+    // placement O(1) candidates (block_candidates == 1) rather than scanning
+    // all remaining ancestors on every pass.
+    constexpr std::int32_t kChainPages = 500;
+    const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
+        .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
+    BlockPool device_pool(kChainPages + 8, {1});
+    BlockPool host_pool(kChainPages, {1});
+    CacheCoordinator coordinator = MakeCoordinator(specs, kPageTokens, device_pool, /*enable_l3_storage=*/false,
+                                                   &host_pool, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                                   /*stream_device_cache_to_host=*/false,
+                                                   /*write_back_evictions=*/false,
+                                                   /*checkpoint_retention_requests=*/0);
+    coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    const auto tokens = TokenRun(kChainPages * kPageTokens, 1000);
+    const auto hashes = HashPages(tokens);
+    const CompletedPages pub{.tokens = tokens, .prefix_hashes = hashes, .first_new_prefix_page = 0};
+    auto hold = CacheCoordinatorTestAccess::Store(coordinator).Boundaries().LinkPublication(pub);
+    for (std::int32_t i = 0; i < kChainPages; ++i) {
+        CacheBlockRef blk = coordinator.Host().AcquireHostBlock(0, 0);
+        ASSERT_TRUE(blk);
+        coordinator.Host().CacheHostBlock(blk, KeyOf(hashes[static_cast<std::size_t>(i)]), std::nullopt);
+    }
+    hold.reset();
+    ASSERT_EQ(coordinator.Host().NumHostCachedBlocks(), kChainPages);
+
+    std::vector<CacheBlockRef> held;
+    held.reserve(kChainPages);
+    std::size_t total_candidates = 0;
+    const std::vector<std::uint32_t> one_group{0};
+    const std::vector<std::int32_t> one_bucket{0};
+    for (std::int32_t step = 0; step < kChainPages; ++step) {
+        auto batch = coordinator.Host().AcquireHostBlocks(one_group, one_bucket);
+        ASSERT_EQ(batch.stats.allocated, 1u);
+        EXPECT_LE(batch.stats.block_candidates, 2u)
+            << "step " << step << " scanned " << batch.stats.block_candidates << " candidates instead of O(1) leaf";
+        total_candidates += batch.stats.block_candidates;
+        // Deepest remaining page must have been evicted leaf-to-root.
+        const std::size_t evicted_idx = static_cast<std::size_t>(kChainPages - 1 - step);
+        EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(KeyOf(hashes[evicted_idx])));
+        if (evicted_idx > 0) {
+            EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(hashes[evicted_idx - 1])));
+        }
+        held.push_back(std::move(batch.blocks.front()));
+    }
+    EXPECT_EQ(total_candidates, static_cast<std::size_t>(kChainPages));
+    held.clear();
+    EXPECT_TRUE(coordinator.ClearCache());
+}
+
+TEST(SlruHostCache, DiskCleanHostCopyCursorRanksBySlruTierAndPreservesPrefixClosure) {
+    // 1) All-Disk-clean Host pool: Probationary blocks must be reclaimed before
+    //    Protected blocks on the block placement path (HostCopyCursor).
+    {
+        const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
+            .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
+        BlockPool device_pool(16, {1});
+        BlockPool host_pool(8, {1});
+        BlockPool disk_pool(16, {1});
+        CacheCoordinator coordinator = MakeCoordinator(specs, kPageTokens, device_pool, /*enable_l3_storage=*/false,
+                                                       &host_pool, &disk_pool, /*snapshot_pool=*/nullptr,
+                                                       /*stream_device_cache_to_host=*/false,
+                                                       /*write_back_evictions=*/true,
+                                                       /*checkpoint_retention_requests=*/0);
+        coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        const auto put_clean = [&](std::span<const std::string> hashes, std::span<const std::int32_t> tokens) {
+            const CompletedPages pub{.tokens = tokens, .prefix_hashes = hashes, .first_new_prefix_page = 0};
+            auto hold = CacheCoordinatorTestAccess::Store(coordinator).Boundaries().LinkPublication(pub);
+            for (const std::string& h : hashes) {
+                const CacheKey key = KeyOf(h);
+                CacheBlockRef hb = coordinator.Host().AcquireHostBlock(0, 0);
+                ASSERT_TRUE(hb);
+                coordinator.Host().CacheHostBlock(hb, key, std::nullopt);
+                const auto meta = coordinator.GroupPrefixIndex(0).MetadataFor(host_pool, hb->Location());
+                CacheBlockRef db = disk_pool.AcquireBlock(0);
+                ASSERT_TRUE(db);
+                coordinator.Disk().CacheDiskBlock(db, key, *meta);
+            }
+            hold.reset();
+        };
+
+        // 4 Protected blocks (older epochs) + 4 Probationary blocks (newer epochs),
+        // all Disk-clean and absent from Device.
+        std::vector<std::string> prot_hashes;
+        std::vector<std::string> prob_hashes;
+        for (int i = 0; i < 4; ++i) {
+            const auto t = TokenRun(kPageTokens, 1000 + 100 * i);
+            const auto h = HashPages(t);
+            put_clean(h, t);
+            const CacheKey key = KeyOf(h[0]);
+            coordinator.Host().TouchHostKeys(std::span{&key, 1}, /*promote_slru=*/true);
+            prot_hashes.push_back(h[0]);
+        }
+        for (int i = 0; i < 4; ++i) {
+            const auto t = TokenRun(kPageTokens, 5000 + 100 * i);
+            const auto h = HashPages(t);
+            put_clean(h, t);
+            prob_hashes.push_back(h[0]);
+        }
+
+        const std::vector<std::uint32_t> four_groups(4, 0);
+        const std::vector<std::int32_t> four_buckets(4, 0);
+        auto batch = coordinator.Host().AcquireHostBlocks(four_groups, four_buckets);
+        ASSERT_EQ(batch.stats.allocated, 4u);
+        // All 4 Probationary blocks must leave; all 4 Protected blocks must stay!
+        for (const std::string& h : prob_hashes) {
+            EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(KeyOf(h)));
+        }
+        for (const std::string& h : prot_hashes) {
+            EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(h)));
+        }
+        batch.blocks.clear();
+        EXPECT_TRUE(coordinator.ClearCache());
+    }
+
+    // 2) Disk-clean prefix closure: older Protected Disk-clean parent P0 with
+    //    newer Probationary Disk-clean child P1 (neither on Device). A 1-block
+    //    placement must evict P1 (child) and NEVER P0 (parent) alone!
+    {
+        const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
+            .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
+        BlockPool device_pool(16, {1});
+        BlockPool host_pool(2, {1});
+        BlockPool disk_pool(16, {1});
+        CacheCoordinator coordinator = MakeCoordinator(specs, kPageTokens, device_pool, /*enable_l3_storage=*/false,
+                                                       &host_pool, &disk_pool, /*snapshot_pool=*/nullptr,
+                                                       /*stream_device_cache_to_host=*/false,
+                                                       /*write_back_evictions=*/true,
+                                                       /*checkpoint_retention_requests=*/0);
+        coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        const auto tokens = TokenRun(2 * kPageTokens, 9000);
+        const auto hashes = HashPages(tokens);
+        const CompletedPages pub{.tokens = tokens, .prefix_hashes = hashes, .first_new_prefix_page = 0};
+        auto hold = CacheCoordinatorTestAccess::Store(coordinator).Boundaries().LinkPublication(pub);
+        for (const std::string& h : hashes) {
+            const CacheKey key = KeyOf(h);
+            CacheBlockRef hb = coordinator.Host().AcquireHostBlock(0, 0);
+            ASSERT_TRUE(hb);
+            coordinator.Host().CacheHostBlock(hb, key, std::nullopt);
+            const auto meta = coordinator.GroupPrefixIndex(0).MetadataFor(host_pool, hb->Location());
+            CacheBlockRef db = disk_pool.AcquireBlock(0);
+            ASSERT_TRUE(db);
+            coordinator.Disk().CacheDiskBlock(db, key, *meta);
+        }
+        hold.reset();
+        const CacheKey p0_key = KeyOf(hashes[0]);
+        coordinator.Host().TouchHostKeys(std::span{&p0_key, 1}, /*promote_slru=*/true);
+
+        CacheBlockRef acquired = coordinator.Host().AcquireHostBlock(0, 0);
+        ASSERT_TRUE(acquired);
+        EXPECT_TRUE(coordinator.Host().ContainsHostCachedBlock(KeyOf(hashes[0])));
+        EXPECT_FALSE(coordinator.Host().ContainsHostCachedBlock(KeyOf(hashes[1])));
+        AssertHostPrefixClosure(coordinator, host_pool);
+        acquired.reset();
+        EXPECT_TRUE(coordinator.ClearCache());
+    }
+
+    // 3) Multi-State Disk-clean ranking by max(SLRU tier, epoch) across siblings.
+    {
+        const std::vector<CacheGroupSpec> specs{
+            CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+            CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        };
+        BlockPool device_pool(16, {1, 1});
+        BlockPool host_pool(4, {1, 1});
+        BlockPool disk_pool(16, {1, 1});
+        CacheCoordinator coordinator = MakeCoordinator(specs, kPageTokens, device_pool, /*enable_l3_storage=*/false,
+                                                       &host_pool, &disk_pool, /*snapshot_pool=*/nullptr,
+                                                       /*stream_device_cache_to_host=*/false,
+                                                       /*write_back_evictions=*/true,
+                                                       /*checkpoint_retention_requests=*/0);
+        coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        const auto put_state_pair = [&](const std::string& h) {
+            for (std::uint32_t g : {0u, 1u}) {
+                const CacheKey key = KeyOf(h, g);
+                CacheBlockRef hb = coordinator.Host().AcquireHostBlock(g, 0);
+                ASSERT_TRUE(hb);
+                coordinator.Host().CacheHostBlock(hb, key, std::nullopt);
+                const auto meta =
+                    coordinator.GroupPrefixIndex(static_cast<std::int32_t>(g)).MetadataFor(host_pool, hb->Location());
+                CacheBlockRef db = disk_pool.AcquireBlock(g);
+                ASSERT_TRUE(db);
+                coordinator.Disk().CacheDiskBlock(db, key, *meta);
+            }
+        };
+        // Pair A: older, one State sibling promoted to Protected -> max tier = 1.
+        // Pair B: newer, both State siblings Probationary -> max tier = 0.
+        put_state_pair("state_pair_a");
+        const CacheKey a_sib1 = KeyOf("state_pair_a", 1);
+        coordinator.Host().TouchHostKeys(std::span{&a_sib1, 1}, /*promote_slru=*/true);
+        put_state_pair("state_pair_b");
+
+        const auto victims = DiskCleanHostCopies(CacheCoordinatorTestAccess::Store(coordinator));
+        ASSERT_EQ(victims.size(), 2u);
+        // Pair B (tier 0) must come before Pair A (max sibling tier 1).
+        EXPECT_EQ(victims[0].slru_tier, 0u);
+        EXPECT_EQ(victims[1].slru_tier, 1u);
+        EXPECT_TRUE(coordinator.ClearCache());
+    }
+}
+
+TEST(SlruHostCache, DiskCleanerPrioritizesProbationaryOverProtectedAndDeepestFirst) {
+    // KV-only Disk cleaner: an older Protected chain and a newer Probationary
+    // chain are both dirty on Host; cleaning budget covers 1 chain -> must
+    // clean the Probationary chain (which SLRU evicts first), not the Protected one.
+    {
+        const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
+            .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
+        BlockPool device_pool(16, {1});
+        BlockPool host_pool(8, {1});
+        BlockPool disk_pool(16, {1});
+        CacheCoordinator coordinator = MakeCoordinator(specs, kPageTokens, device_pool, /*enable_l3_storage=*/false,
+                                                       &host_pool, &disk_pool, /*snapshot_pool=*/nullptr,
+                                                       /*stream_device_cache_to_host=*/false,
+                                                       /*write_back_evictions=*/true,
+                                                       /*checkpoint_retention_requests=*/0);
+        coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        DiskConfig cfg{};
+        cfg.max_operations = 4;
+        cfg.max_host_blocks = 8;
+        cfg.max_write_host_blocks = 4;  // target = 4 parents; fill Host so empty < 4
+        cfg.max_blocks_per_operation = 2;
+        cfg.max_queued_cleanings = 8;
+        cfg.min_prefetch_tokens = 1;
+        cfg.wait_timeout_us = 1000;
+        cfg.ready_timeout_us = 1000;
+        DiskTransferManager disks{coordinator, cfg};
+
+        const auto place_chain = [&](std::span<const std::string> hashes, std::span<const std::int32_t> tokens,
+                                     std::uint64_t epoch) {
+            const CompletedPages pub{.tokens = tokens, .prefix_hashes = hashes, .first_new_prefix_page = 0};
+            auto hold = CacheCoordinatorTestAccess::Store(coordinator).Boundaries().LinkPublication(pub);
+            for (std::size_t i = 0; i < hashes.size(); ++i) {
+                CacheBlockRef hb = coordinator.Host().AcquireHostBlock(0, 0);
+                ASSERT_TRUE(hb);
+                PrefixCacheIndex::CachedBlockMetadata meta{};
+                meta.eviction.last_access_epoch = epoch;
+                meta.eviction.logical_block_index = static_cast<std::int32_t>(i);
+                meta.max_access_epoch = epoch;
+                coordinator.Host().CacheHostBlock(hb, KeyOf(hashes[i]), meta);
+            }
+            hold.reset();
+        };
+
+        // Chain A (2 pages, older epoch 10, promoted to Protected).
+        const auto t_prot = TokenRun(2 * kPageTokens, 100);
+        const auto h_prot = HashPages(t_prot);
+        place_chain(h_prot, t_prot, 10);
+        coordinator.Host().TouchHostKeys(FullKeys(h_prot), /*promote_slru=*/true);
+
+        // Chain B (2 pages, newer epoch 50, Probationary).
+        const auto t_prob = TokenRun(2 * kPageTokens, 200);
+        const auto h_prob = HashPages(t_prob);
+        place_chain(h_prob, t_prob, 50);
+
+        // Filler (2 pages, epoch 100, Probationary) so empty parents = 2 < target 4.
+        const auto t_fill = TokenRun(2 * kPageTokens, 300);
+        const auto h_fill = HashPages(t_fill);
+        place_chain(h_fill, t_fill, 100);
+
+        disks.StartCleaning();
+        const auto writes = disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u);
+        disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+
+        // Probationary Chain B must be cleaned to Disk; Protected Chain A stays dirty!
+        for (const std::string& h : h_prob) {
+            EXPECT_TRUE(coordinator.Disk().ContainsDiskCachedBlock(KeyOf(h)));
+        }
+        for (const std::string& h : h_prot) {
+            EXPECT_FALSE(coordinator.Disk().ContainsDiskCachedBlock(KeyOf(h)));
+        }
+        EXPECT_TRUE(coordinator.ClearCache());
+    }
+
+    // Hybrid Disk cleaner: older Protected checkpoint vs newer Probationary
+    // checkpoint -> Disk cleaner must write the Probationary checkpoint first!
+    {
+        const std::vector<CacheGroupSpec> specs{
+            CacheGroupSpec{
+                .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens},
+            CacheGroupSpec{.attn_kind = AttnKind::kState, .cache_blocks_per_lcm_block = 1, .block_granularity = 0},
+        };
+        BlockPool device_pool(16, {1, 1});
+        BlockPool host_pool(8, {1, 1});
+        BlockPool disk_pool(16, {1, 1});
+        CacheCoordinator coordinator = MakeCoordinator(specs, kPageTokens, device_pool, /*enable_l3_storage=*/false,
+                                                       &host_pool, &disk_pool, /*snapshot_pool=*/nullptr,
+                                                       /*stream_device_cache_to_host=*/false,
+                                                       /*write_back_evictions=*/true,
+                                                       /*checkpoint_retention_requests=*/0);
+        coordinator.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+        DiskConfig cfg{};
+        cfg.max_operations = 4;
+        cfg.max_host_blocks = 8;
+        cfg.max_write_host_blocks = 4;
+        cfg.max_blocks_per_operation = 2;
+        cfg.max_queued_cleanings = 8;
+        cfg.min_prefetch_tokens = 1;
+        cfg.wait_timeout_us = 1000;
+        cfg.ready_timeout_us = 1000;
+        DiskTransferManager disks{coordinator, cfg};
+
+        const auto place_ckpt = [&](std::span<const std::string> hashes, std::span<const std::int32_t> tokens,
+                                    std::uint64_t epoch) {
+            const CompletedPages pub{
+                .tokens = tokens, .prefix_hashes = hashes, .first_new_prefix_page = 0, .publish_state = true};
+            auto hold = CacheCoordinatorTestAccess::Store(coordinator).Boundaries().LinkPublication(pub);
+            PrefixCacheIndex::CachedBlockMetadata meta{};
+            meta.eviction.last_access_epoch = epoch;
+            meta.eviction.logical_block_index = 0;
+            meta.max_access_epoch = epoch;
+            CacheBlockRef kv = coordinator.Host().AcquireHostBlock(0, 0);
+            CacheBlockRef st = coordinator.Host().AcquireHostBlock(1, 0);
+            ASSERT_TRUE(kv && st);
+            coordinator.Host().CacheHostBlock(kv, KeyOf(hashes[0], 0), meta);
+            coordinator.Host().CacheHostBlock(st, KeyOf(hashes[0], 1), meta);
+            hold.reset();
+        };
+
+        const auto t_a = TokenRun(kPageTokens, 100);
+        const auto h_a = HashPages(t_a);
+        place_ckpt(h_a, t_a, 10);
+        const std::array<CacheKey, 2> a_keys{KeyOf(h_a[0], 0), KeyOf(h_a[0], 1)};
+        coordinator.Host().TouchHostKeys(a_keys, /*promote_slru=*/true);
+
+        const auto t_b = TokenRun(kPageTokens, 200);
+        const auto h_b = HashPages(t_b);
+        place_ckpt(h_b, t_b, 50);
+
+        const auto t_c = TokenRun(kPageTokens, 300);
+        const auto h_c = HashPages(t_c);
+        place_ckpt(h_c, t_c, 100);
+
+        disks.StartCleaning();
+        const auto writes = disks.TakeCommands();
+        ASSERT_EQ(writes.size(), 1u);
+        disks.Complete(cache::DiskDone{.op_id = writes[0].op_id, .success = true});
+
+        EXPECT_TRUE(coordinator.Disk().ContainsDiskCachedBlock(KeyOf(h_b[0], 1)));
+        EXPECT_FALSE(coordinator.Disk().ContainsDiskCachedBlock(KeyOf(h_a[0], 1)));
+        EXPECT_TRUE(coordinator.ClearCache());
+    }
+}
+
+TEST(SlruSharedL2Pool, ReserveRefreshesWithoutPromotingWhileTouchAndLookupPromote) {
+    const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
+        .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
+    SharedL2Pool pool(specs, kPageTokens, {1}, /*num_lcm_blocks=*/4, /*headroom_lcm_blocks=*/0,
+                      /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0,
+                      PrefixCacheEvictionConfig::Slru());
+
+    const auto t_dup = TokenRun(kPageTokens, 100);
+    const auto h_dup = HashPages(t_dup);
+    const auto t_hit = TokenRun(kPageTokens, 200);
+    const auto h_hit = HashPages(t_hit);
+    const auto link_for = [](const std::string& h) {
+        return std::vector<BoundaryLink>{
+            BoundaryLink{.hash = ContentHash{h}, .parent_hash = ContentHash{}, .boundary_tokens = kPageTokens}};
+    };
+
+    // Rank 1 writes cold prefix `h_dup` and `h_hit`.
+    {
+        const auto r1 = pool.Reserve(/*client=*/1, FullKeys(h_dup), std::vector<std::int32_t>{0});
+        ASSERT_NE(r1.ticket, 0u);
+        pool.Commit(/*client=*/1, r1.ticket, {}, link_for(h_dup[0]));
+        const auto r2 = pool.Reserve(/*client=*/1, FullKeys(h_hit), std::vector<std::int32_t>{0});
+        ASSERT_NE(r2.ticket, 0u);
+        pool.Commit(/*client=*/1, r2.ticket, {}, link_for(h_hit[0]));
+    }
+
+    // Rank 2 offers a duplicate cold write of `h_dup` via Reserve -> returns
+    // kHostCached (ticket 0) and refreshes epoch WITHOUT promoting to Protected!
+    const auto dup_res = pool.Reserve(/*client=*/2, FullKeys(h_dup), std::vector<std::int32_t>{0});
+    EXPECT_EQ(dup_res.ticket, 0u);
+    EXPECT_EQ(dup_res.pages[0], SharedL2Pool::kHostCached);
+
+    // Rank 2 genuinely hits `h_hit` via Touch -> promotes `h_hit` to Protected.
+    pool.Touch(FullKeys(h_hit));
+
+    // Fill the remaining 2 slots + 4 more 1-shot writes: `h_dup` (Probationary)
+    // must be evicted while `h_hit` (Protected) survives!
+    for (int i = 0; i < 6; ++i) {
+        const auto t = TokenRun(kPageTokens, 1000 + 100 * i);
+        const auto h = HashPages(t);
+        const auto r = pool.Reserve(/*client=*/3, FullKeys(h), std::vector<std::int32_t>{0});
+        ASSERT_NE(r.ticket, 0u);
+        pool.Commit(/*client=*/3, r.ticket, {}, link_for(h[0]));
+    }
+
+    const SharedL2Pool::Hit dup_lookup = pool.Lookup(
+        /*client=*/4, PromptPrefix{.prefix_hashes = h_dup, .tokens = t_dup, .max_tokens = kPageTokens});
+    EXPECT_EQ(dup_lookup.num_tokens, 0);
+    const SharedL2Pool::Hit hit_lookup = pool.Lookup(
+        /*client=*/4, PromptPrefix{.prefix_hashes = h_hit, .tokens = t_hit, .max_tokens = kPageTokens});
+    EXPECT_EQ(hit_lookup.num_tokens, kPageTokens);
+    pool.Release(/*client=*/4, hit_lookup.ticket);
+    EXPECT_TRUE(pool.ClearCache());
+}
+
+TEST(SlruSharedL2Pool, PureKvWriteLinksPrefixTreeAndPreservesRootOnSingleSlotEviction) {
+    // End-to-end pure-KV rank -> TierTransferManager::StartSharedL2Writes ->
+    // SharedL2Pool::Reserve + Commit (with op.prefix_links, zero checkpoints).
+    // A 2-page pool filled with [P0, P1] that needs 1 slot must evict leaf P1
+    // and retain root P0 so a prefix lookup still matches P0!
+    const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
+        .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
+    BlockPool rank_device(16, {1});
+    BlockPool rank_proxy_host(16, {1});
+    CacheCoordinator rank_coord = MakeCoordinator(specs, kPageTokens, rank_device, /*enable_l3_storage=*/false,
+                                                  &rank_proxy_host, /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                                  /*stream_device_cache_to_host=*/true, /*write_back_evictions=*/false,
+                                                  /*checkpoint_retention_requests=*/0);
+    TierTransferManager rank_transfers{rank_coord};
+    SharedL2Pool owner_pool(specs, kPageTokens, {1}, /*num_lcm_blocks=*/2, /*headroom_lcm_blocks=*/0,
+                            /*checkpoint_retention_requests=*/0, /*checkpoint_retention_leaf_distance=*/0,
+                            PrefixCacheEvictionConfig::Slru());
+
+    // Publish 2-page chain [P0, P1] on the rank and start a shared L2 write.
+    const auto p_tokens = TokenRun(2 * kPageTokens, 100);
+    const auto p_hashes = HashPages(p_tokens);
+    std::vector<BlockTable> tables(1);
+    auto adm = AdmitForTest(rank_coord, tables, 2 * kPageTokens);
+    ASSERT_TRUE(adm.has_value());
+    CacheCompletedBlocksForTest(rank_coord, tables, p_hashes, adm->access_epoch, 0, 2 * kPageTokens,
+                                CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/true,
+                                /*publish_state=*/false);
+    rank_coord.Free(tables);
+
+    const SharedL2Config limits{.max_writes_in_flight = 4, .max_keys_per_write = 16};
+    const std::vector<SharedL2WriteOperation> writes = rank_transfers.StartSharedL2Writes(limits);
+    ASSERT_EQ(writes.size(), 1u);
+    EXPECT_TRUE(writes[0].checkpoints.empty());
+    ASSERT_EQ(writes[0].prefix_links.size(), 2u);
+    EXPECT_TRUE(writes[0].prefix_links[0].parent_hash.empty());
+    EXPECT_EQ(writes[0].prefix_links[1].parent_hash, ContentHash{p_hashes[0]});
+
+    const auto res = owner_pool.Reserve(/*client=*/1, writes[0].keys, writes[0].buckets);
+    ASSERT_NE(res.ticket, 0u);
+    owner_pool.Commit(/*client=*/1, res.ticket, writes[0].checkpoints, writes[0].prefix_links);
+    rank_transfers.CompleteSharedL2Write(cache::SharedL2WriteDone{.op_id = writes[0].op_id});
+
+    // Pool is now full (2/2) with P0 -> P1 (ascending epochs in Probationary).
+    // Reserve 1 slot for an unrelated page Q0: must evict leaf P1, keeping P0!
+    const auto q_tokens = TokenRun(kPageTokens, 500);
+    const auto q_hashes = HashPages(q_tokens);
+    const auto q_res = owner_pool.Reserve(/*client=*/2, FullKeys(q_hashes), std::vector<std::int32_t>{0});
+    ASSERT_NE(q_res.ticket, 0u);
+    owner_pool.Commit(
+        /*client=*/2, q_res.ticket, {},
+        std::vector<BoundaryLink>{BoundaryLink{
+            .hash = ContentHash{q_hashes[0]}, .parent_hash = ContentHash{}, .boundary_tokens = kPageTokens}});
+
+    // Lookup of [P0, P1] must still hit the shorter prefix P0 (4 tokens)!
+    const SharedL2Pool::Hit hit = owner_pool.Lookup(
+        /*client=*/3, PromptPrefix{.prefix_hashes = p_hashes, .tokens = p_tokens, .max_tokens = 2 * kPageTokens});
+    EXPECT_EQ(hit.num_tokens, kPageTokens);
+    ASSERT_NE(hit.ticket, 0u);
+    owner_pool.Release(/*client=*/3, hit.ticket);
+
+    // Invalid wire prefix link must be rejected before mutating pool state.
+    const auto bad_tokens = TokenRun(kPageTokens, 900);
+    const auto bad_hashes = HashPages(bad_tokens);
+    const auto bad_res = owner_pool.Reserve(/*client=*/2, FullKeys(bad_hashes), std::vector<std::int32_t>{0});
+    ASSERT_NE(bad_res.ticket, 0u);
+    EXPECT_THROW(owner_pool.Commit(
+                     /*client=*/2, bad_res.ticket, {},
+                     std::vector<BoundaryLink>{BoundaryLink{.hash = ContentHash{bad_hashes[0]},
+                                                            .parent_hash = ContentHash{bad_hashes[0]},
+                                                            .boundary_tokens = kPageTokens}}),
+                 std::invalid_argument);
+    owner_pool.Disconnect(/*client=*/2);
+    EXPECT_TRUE(owner_pool.ClearCache());
+}
+
+TEST(SlruHostCache, WriteBackPureKvLazySegmentPlannerPreservesOrderAndScalesWithManyLeaves) {
+    // Realistic write-back pure-KV SLRU workload with many distinct branches /
+    // Host leaves and Protected saturated at the 75% cap: AcquireHostSegments
+    // must stream lazily from SlruState::host_leaf_order (without scanning all
+    // Host leaves), evict Probationary leaves deepest-first before Protected
+    // leaves, preserve prefix closure, and keep promoted roots intact.
+    constexpr std::int32_t kNumHotSessions = 400;
+    constexpr std::int32_t kHotChainLen = 4;  // 1,600 blocks -> Protected (cap 75% of 2400 = 1800)
+    constexpr std::int32_t kNumColdLeaves = 400;
+    constexpr std::int32_t kColdChainLen = 2;  // 800 blocks -> Probationary (fills remaining 25%)
+    constexpr std::int32_t kHostCap = kNumHotSessions * kHotChainLen + kNumColdLeaves * kColdChainLen;
+
+    const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
+        .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
+    BlockPool device{16, {1}};
+    BlockPool host{kHostCap, {1}};
+    auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                 /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                 /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                 /*checkpoint_retention_requests=*/0);
+    coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    std::vector<std::vector<std::string>> hot_hashes;
+    hot_hashes.reserve(kNumHotSessions);
+    for (std::int32_t s = 0; s < kNumHotSessions; ++s) {
+        const auto tokens = TokenRun(kHotChainLen * kPageTokens, 100000 + s * 100);
+        const auto hashes = HashPages(tokens);
+        std::vector<BlockTable> tables(1);
+        auto adm = AdmitForTest(coord, tables, kHotChainLen * kPageTokens);
+        ASSERT_TRUE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, hashes, adm->access_epoch, 0, kHotChainLen * kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                    /*publish_state=*/false);
+        for (std::int32_t p = 0; p < kHotChainLen; ++p) {
+            CacheBlockRef hblk = host.AcquireBlock(0);
+            ASSERT_TRUE(hblk);
+            coord.Host().CacheHostBlock(hblk, KeyOf(hashes[static_cast<std::size_t>(p)]),
+                                        PrefixCacheIndex::CachedBlockMetadata{
+                                            .eviction = {.last_access_epoch = adm->access_epoch,
+                                                         .logical_block_index = p,
+                                                         .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                        });
+        }
+        coord.Free(tables);
+        // Clear Device so Host copies become Host-only, then promote all 4 pages to Protected.
+        coord.ClearDeviceCache();
+        const auto keys = FullKeys(hashes);
+        coord.Host().TouchHostKeys(keys, /*promote_slru=*/true);
+        hot_hashes.push_back(hashes);
+    }
+    EXPECT_EQ(coord.GroupPrefixIndex(0).SlruProtectedCount(host), kNumHotSessions * kHotChainLen);
+
+    // Fill the remaining 25% Probationary space with 400 cold 2-page chains
+    // where root page 0 has an OLDER epoch than leaf page 1 (matching multi-chunk
+    // publication order): segment eviction must evict cold leaf page 1 before
+    // cold root page 0, and must never evict Protected hot sessions while cold
+    // Probationary leaves remain.
+    std::vector<std::vector<std::string>> cold_hashes;
+    cold_hashes.reserve(kNumColdLeaves);
+    for (std::int32_t c = 0; c < kNumColdLeaves; ++c) {
+        const auto tokens = TokenRun(kColdChainLen * kPageTokens, 500000 + c * 100);
+        const auto hashes = HashPages(tokens);
+        std::vector<BlockTable> tables(1);
+        auto adm = AdmitForTest(coord, tables, kColdChainLen * kPageTokens);
+        ASSERT_TRUE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, hashes, adm->access_epoch, 0, kColdChainLen * kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                    /*publish_state=*/false);
+        for (std::int32_t p = 0; p < kColdChainLen; ++p) {
+            CacheBlockRef hblk = host.AcquireBlock(0);
+            ASSERT_TRUE(hblk);
+            coord.Host().CacheHostBlock(
+                hblk, KeyOf(hashes[static_cast<std::size_t>(p)]),
+                PrefixCacheIndex::CachedBlockMetadata{
+                    .eviction = {.last_access_epoch = adm->access_epoch + static_cast<std::uint64_t>(p),
+                                 .logical_block_index = p,
+                                 .boundary_kind = CacheBoundaryKind::kEndpoint},
+                });
+        }
+        coord.Free(tables);
+        coord.ClearDeviceCache();
+        cold_hashes.push_back(hashes);
+    }
+    EXPECT_EQ(coord.Host().NumHostCachedBlocks(), kHostCap);
+
+    // Place 400 single-block segments via AcquireHostSegments: should evict
+    // cold leaf page 1 (strictly before cold root page 0 for every cold chain)
+    // while retaining 100% of hot Protected sessions.
+    for (std::int32_t i = 0; i < kNumColdLeaves; ++i) {
+        const std::array<std::uint32_t, 1> groups{0};
+        const std::array<std::int32_t, 1> buckets{0};
+        const std::array<HostCache::HostSegmentRows, 1> segs{
+            HostCache::HostSegmentRows{.first_row = 0, .past_end_row = 1}};
+        auto batch = coord.Host().AcquireHostSegments(groups, buckets, segs);
+        ASSERT_EQ(batch.stats.allocated, 1u);
+        const auto scan_tokens = TokenRun(kPageTokens, 900000 + i * 10);
+        const auto scan_hashes = HashPages(scan_tokens);
+        std::vector<BlockTable> tables(1);
+        auto adm = AdmitForTest(coord, tables, kPageTokens);
+        ASSERT_TRUE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, scan_hashes, adm->access_epoch, 0, kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                    /*publish_state=*/false);
+        coord.Host().CacheHostBlock(batch.blocks[0], KeyOf(scan_hashes[0]),
+                                    PrefixCacheIndex::CachedBlockMetadata{
+                                        .eviction = {.last_access_epoch = adm->access_epoch,
+                                                     .logical_block_index = 0,
+                                                     .boundary_kind = CacheBoundaryKind::kEndpoint},
+                                    });
+        coord.Free(tables);
+        coord.ClearDeviceCache();
+    }
+
+    // Every cold chain must preserve prefix closure (never leaf without root),
+    // and every hot Protected session must remain 100% intact.
+    for (const auto& ch : cold_hashes) {
+        const bool has_root = coord.Host().ContainsHostCachedBlock(KeyOf(ch[0]));
+        const bool has_leaf = coord.Host().ContainsHostCachedBlock(KeyOf(ch[1]));
+        EXPECT_FALSE(has_leaf && !has_root);
+    }
+    std::int32_t retained_hot = 0;
+    for (const auto& hh : hot_hashes) {
+        for (const std::string& h : hh) {
+            if (coord.Host().ContainsHostCachedBlock(KeyOf(h))) {
+                ++retained_hot;
+            }
+        }
+    }
+    EXPECT_EQ(retained_hot, kNumHotSessions * kHotChainLen);
+}
+
+TEST(SlruHostCache, WriteBackPureKvLazySegmentPlannerPrioritizesDeviceDuplicatesAndSkipsPinnedLeaves) {
+    // Verify Stage 1 (Device-covered Host leaves), Stage 2 (duplicate_kv),
+    // Stage 4 (Probationary before Protected with pinned leaf skipped), and
+    // prefix closure in planPureKvSlruHostSegments.
+    const std::vector<CacheGroupSpec> specs{CacheGroupSpec{
+        .attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPageTokens}};
+    BlockPool device{8, {1}};
+    BlockPool host{6, {1}};
+    auto coord = MakeCoordinator(specs, kPageTokens, device, /*enable_l3_storage=*/false, &host,
+                                 /*disk_pool=*/nullptr, /*snapshot_pool=*/nullptr,
+                                 /*stream_device_cache_to_host=*/false, /*write_back_evictions=*/true,
+                                 /*checkpoint_retention_requests=*/0);
+    coord.ConfigureEviction(PrefixCacheEvictionConfig::Slru());
+
+    // Chain A [A0, A1]: Host-only, pinned at A1 (so neither A1 nor A0 may be evicted).
+    const auto a_hashes = HashPages(TokenRun(2 * kPageTokens, 100));
+    // Chain B [B0, B1]: Host-only, Probationary unpinned.
+    const auto b_hashes = HashPages(TokenRun(2 * kPageTokens, 200));
+    // Chain C [C0, C1]: Resident on BOTH Device and Host, Protected on Host ->
+    // Device duplicate must STILL be reclaimed before dirty Host-only Probationary B!
+    const auto c_hashes = HashPages(TokenRun(2 * kPageTokens, 300));
+
+    auto publish_chain = [&](const std::vector<std::string>& hashes, bool clear_device) {
+        std::vector<BlockTable> tables(1);
+        auto adm = AdmitForTest(coord, tables, 2 * kPageTokens);
+        ASSERT_TRUE(adm.has_value());
+        CacheCompletedBlocksForTest(coord, tables, hashes, adm->access_epoch, 0, 2 * kPageTokens,
+                                    CacheBoundaryKind::kEndpoint, /*stream_completed_to_host=*/false,
+                                    /*publish_state=*/false);
+        for (std::int32_t p = 0; p < 2; ++p) {
+            CacheBlockRef hblk = host.AcquireBlock(0);
+            ASSERT_TRUE(hblk);
+            coord.Host().CacheHostBlock(
+                hblk, KeyOf(hashes[static_cast<std::size_t>(p)]),
+                PrefixCacheIndex::CachedBlockMetadata{
+                    .eviction = {.last_access_epoch = adm->access_epoch + static_cast<std::uint64_t>(p),
+                                 .logical_block_index = p,
+                                 .boundary_kind = CacheBoundaryKind::kEndpoint},
+                });
+        }
+        coord.Free(tables);
+        if (clear_device) {
+            coord.ClearDeviceCache();
+        }
+    };
+
+    publish_chain(a_hashes, /*clear_device=*/true);
+    publish_chain(b_hashes, /*clear_device=*/true);
+    publish_chain(c_hashes, /*clear_device=*/false);
+    // Promote C to Protected on Host while keeping C resident on Device.
+    coord.Host().TouchHostKeys(FullKeys(c_hashes), /*promote_slru=*/true);
+    EXPECT_EQ(coord.GroupPrefixIndex(0).SlruProtectedCount(host), 2);
+    // Pin A1 on Host so Chain A is blocked.
+    CacheBlockRef pin_a1 = coord.GroupPrefixIndex(0).Find(host, KeyOf(a_hashes[1]));
+    ASSERT_TRUE(pin_a1);
+
+    // Request 1 block via AcquireHostSegments: must reclaim Device duplicate C1 first!
+    {
+        const std::array<std::uint32_t, 1> groups{0};
+        const std::array<std::int32_t, 1> buckets{0};
+        const std::array<HostCache::HostSegmentRows, 1> segs{
+            HostCache::HostSegmentRows{.first_row = 0, .past_end_row = 1}};
+        auto batch = coord.Host().AcquireHostSegments(groups, buckets, segs);
+        ASSERT_EQ(batch.stats.allocated, 1u);
+        EXPECT_FALSE(coord.Host().ContainsHostCachedBlock(KeyOf(c_hashes[1])));
+        EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(KeyOf(c_hashes[0])));
+        EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(KeyOf(b_hashes[1])));
+        EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(KeyOf(a_hashes[0])));
+        EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(KeyOf(a_hashes[1])));
+        // Re-park the freed block back into C1? No, drop batch so 1 slot is free,
+        // then request 3 blocks so C0 (Device duplicate) + B1 (dirty Probationary leaf)
+        // are evicted while pinned Chain A stays intact!
+    }
+    {
+        const std::array<std::uint32_t, 3> groups{0, 0, 0};
+        const std::array<std::int32_t, 3> buckets{0, 0, 0};
+        const std::array<HostCache::HostSegmentRows, 1> segs{
+            HostCache::HostSegmentRows{.first_row = 0, .past_end_row = 3}};
+        auto batch = coord.Host().AcquireHostSegments(groups, buckets, segs);
+        ASSERT_EQ(batch.stats.allocated, 3u);
+        EXPECT_FALSE(coord.Host().ContainsHostCachedBlock(KeyOf(c_hashes[0])));
+        EXPECT_FALSE(coord.Host().ContainsHostCachedBlock(KeyOf(b_hashes[1])));
+        EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(KeyOf(b_hashes[0])));
+        EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(KeyOf(a_hashes[0])));
+        EXPECT_TRUE(coord.Host().ContainsHostCachedBlock(KeyOf(a_hashes[1])));
+    }
 }
 
 }  // namespace

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <memory_resource>
 #include <numeric>
@@ -34,6 +35,7 @@
 #include <vector>
 
 #include "cache/coordinator/clean_host_copies.h"
+#include "cache/coordinator/eviction_candidates.h"
 #include "cache/coordinator/flat_hash_map.h"
 #include "cache/coordinator/host_cache.h"
 #include "cache/coordinator/shadow_occupancy.h"
@@ -47,10 +49,21 @@ namespace tokenspeed {
 namespace {
 
 bool HostCopyOlder(const HostCopyVictim& a, const HostCopyVictim& b) {
-    return std::tuple{a.epoch, a.members.front().first, a.members.front().second.lcm_block_id,
-                      a.members.front().second.slot_index} < std::tuple{b.epoch, b.members.front().first,
+    return std::tuple{a.slru_tier,
+                      a.epoch,
+                      a.position_rank,
+                      a.members.front().first,
+                      a.members.front().second.lcm_block_id,
+                      a.members.front().second.slot_index} < std::tuple{b.slru_tier,
+                                                                        b.epoch,
+                                                                        b.position_rank,
+                                                                        b.members.front().first,
                                                                         b.members.front().second.lcm_block_id,
                                                                         b.members.front().second.slot_index};
+}
+
+bool HostCopyAfter(const HostCopyVictim& a, const HostCopyVictim& b) {
+    return HostCopyOlder(b, a);
 }
 
 class HostKvDuplicateCursor {
@@ -329,19 +342,32 @@ struct HostCopyCursor::State {
         : store_{store},
           host_pool_{store.HostPool()},
           disk_pool_{store.DiskPool()},
+          use_slru_{store.UsesSlru()},
+          enforce_prefix_closure_{store.UsesSlru() && store.HasPrefixClosedGroups()},
           stage_{disk_clean_only ? Stage::kDiskClean : Stage::kDead} {
         if (!disk_pool_ || !host_pool_) {
             stage_ = Stage::kDone;
         }
     }
 
+    void NotifyTaken(std::uint32_t group_id, CacheBlockLocation location) {
+        seen_.insert(location);
+        if (enforce_prefix_closure_) {
+            recordTaken(group_id, location);
+        }
+    }
+
     std::optional<HostCopyVictim> Next() {
         while (true) {
-            if (buffered_index_ < buffered_.size()) {
-                return std::move(buffered_[buffered_index_++]);
+            if (stage_ != Stage::kDiskClean && buffered_index_ < buffered_.size()) {
+                HostCopyVictim victim = std::move(buffered_[buffered_index_++]);
+                recordVictimTaken(victim);
+                return victim;
             }
-            buffered_.clear();
-            buffered_index_ = 0;
+            if (stage_ != Stage::kDiskClean) {
+                buffered_.clear();
+                buffered_index_ = 0;
+            }
 
             switch (stage_) {
                 case Stage::kDead:
@@ -366,18 +392,22 @@ struct HostCopyCursor::State {
                             break;
                         }
                         if (seen_.insert(candidate->location)) {
-                            return HostCopyVictim{0, {{candidate->group_id, candidate->location}}};
+                            HostCopyVictim victim{0, {{candidate->group_id, candidate->location}}};
+                            recordVictimTaken(victim);
+                            return victim;
                         }
                     }
                     stage_ = Stage::kDiskClean;
                     continue;
                 }
-                case Stage::kDiskClean:
-                    if (!loadNextDiskCleanEpoch()) {
-                        stage_ = Stage::kDone;
-                        return std::nullopt;
+                case Stage::kDiskClean: {
+                    if (auto victim = nextDiskCleanVictim()) {
+                        recordVictimTaken(*victim);
+                        return victim;
                     }
-                    continue;
+                    stage_ = Stage::kDone;
+                    return std::nullopt;
+                }
                 case Stage::kDone:
                     return std::nullopt;
             }
@@ -504,7 +534,62 @@ private:
         std::ranges::sort(buffered_, HostCopyOlder);
     }
 
-    bool loadNextDiskCleanEpoch() {
+    void recordVictimTaken(const HostCopyVictim& victim) {
+        if (!enforce_prefix_closure_) {
+            return;
+        }
+        for (const auto& [group_id, location] : victim.members) {
+            recordTaken(group_id, location);
+        }
+    }
+
+    void recordTaken(std::uint32_t group_id, CacheBlockLocation location) {
+        if (!taken_recorded_.insert(location)) {
+            return;
+        }
+        const BoundaryTree::Node* node = store_.Groups()[group_id].Index().BoundaryOf(*host_pool_, location);
+        if (node == nullptr) {
+            return;
+        }
+        std::int32_t& rem_entries = *remaining_host_entries_.TryEmplace(node, node->Entries(BoundaryTree::kHost)).first;
+        if (rem_entries > 0) {
+            --rem_entries;
+        }
+        if (rem_entries == 0 && node->PendingHostStores() == 0 && node->parent != nullptr) {
+            const BoundaryTree::Node* parent = node->parent;
+            std::int32_t& rem_children = *remaining_host_children_.TryEmplace(parent, parent->children_on_host).first;
+            if (rem_children > 0) {
+                --rem_children;
+                if (rem_children == 0) {
+                    unlockDiskCleanClosedParent(parent);
+                }
+            }
+        }
+    }
+
+    void unlockDiskCleanClosedParent(const BoundaryTree::Node* parent) {
+        store_.ForEachClosedBoundaryKey(*parent, [&](std::size_t g, const CacheKey& key) {
+            const CacheGroup& group = store_.Groups()[g];
+            const auto entry = group.Index().Inspect(*host_pool_, key);
+            if (!entry || entry->pinned || !entry->has_disk_peer || seen_.contains(entry->location)) {
+                return;
+            }
+            const std::int32_t pos = entry->metadata.eviction.logical_block_index;
+            disk_clean_unlocked_.push_back(HostCopyVictim{
+                .epoch = entry->metadata.eviction.last_access_epoch,
+                .members = {{group.Id(), entry->location}},
+                .slru_tier = entry->metadata.eviction.slru_tier,
+                .position_rank = pos >= 0 ? -pos : 0,
+            });
+            std::ranges::push_heap(disk_clean_unlocked_, HostCopyAfter);
+        });
+    }
+
+    bool usesDiskCleanHostLeafOrder(std::size_t group_index) const noexcept {
+        return enforce_prefix_closure_ && store_.Groups()[group_index].Matcher().IsPrefixClosed();
+    }
+
+    std::optional<HostCopyVictim> nextDiskCleanVictim() {
         if (!disk_clean_initialized_) {
             disk_clean_initialized_ = true;
             for (std::size_t i = 0; i < store_.Groups().size(); ++i) {
@@ -514,39 +599,86 @@ private:
             }
             disk_cursors_.resize(disk_groups_.size());
         }
+        while (true) {
+            while (!disk_clean_unlocked_.empty() &&
+                   seen_.contains(disk_clean_unlocked_.front().members.front().second)) {
+                std::ranges::pop_heap(disk_clean_unlocked_, HostCopyAfter);
+                disk_clean_unlocked_.pop_back();
+            }
+            if (buffered_index_ >= buffered_.size()) {
+                buffered_.clear();
+                buffered_index_ = 0;
+                const std::optional<PrefixCacheIndex::EvictionRank> unlocked_limit =
+                    disk_clean_unlocked_.empty()
+                        ? std::nullopt
+                        : std::optional<PrefixCacheIndex::EvictionRank>{PrefixCacheIndex::EvictionRank{
+                              .slru_tier = disk_clean_unlocked_.front().slru_tier,
+                              .epoch = disk_clean_unlocked_.front().epoch,
+                          }};
+                loadNextDiskCleanRank(unlocked_limit);
+            }
+            const bool has_buffered = buffered_index_ < buffered_.size();
+            const bool has_unlocked = !disk_clean_unlocked_.empty();
+            if (!has_buffered && !has_unlocked) {
+                return std::nullopt;
+            }
+            if (has_unlocked &&
+                (!has_buffered || HostCopyOlder(disk_clean_unlocked_.front(), buffered_[buffered_index_]))) {
+                std::ranges::pop_heap(disk_clean_unlocked_, HostCopyAfter);
+                HostCopyVictim victim = std::move(disk_clean_unlocked_.back());
+                disk_clean_unlocked_.pop_back();
+                seen_.insert(victim.members.front().second);
+                return victim;
+            }
+            return std::move(buffered_[buffered_index_++]);
+        }
+    }
+
+    void loadNextDiskCleanRank(std::optional<PrefixCacheIndex::EvictionRank> max_rank) {
         while (buffered_.empty()) {
-            std::optional<std::uint64_t> min_epoch;
+            std::optional<PrefixCacheIndex::EvictionRank> min_rank;
             for (std::size_t i = 0; i < disk_groups_.size(); ++i) {
-                if (const auto ep =
-                        store_.Groups()[disk_groups_[i]].Index().PeekDiskCommonEpoch(*host_pool_, disk_cursors_[i])) {
-                    min_epoch = min_epoch ? std::min(*min_epoch, *ep) : *ep;
+                const std::size_t g = disk_groups_[i];
+                if (const auto rank = store_.Groups()[g].Index().PeekDiskCommonRank(*host_pool_, disk_cursors_[i],
+                                                                                    usesDiskCleanHostLeafOrder(g))) {
+                    min_rank = min_rank ? std::min(*min_rank, *rank) : *rank;
                 }
             }
-            if (!min_epoch) {
-                return false;
+            if (!min_rank || (max_rank && *min_rank > *max_rank)) {
+                return;
             }
             for (std::size_t i = 0; i < disk_groups_.size(); ++i) {
                 const std::size_t g = disk_groups_[i];
                 const auto& group = store_.Groups()[g];
-                const auto ep = group.Index().PeekDiskCommonEpoch(*host_pool_, disk_cursors_[i]);
-                if (!ep || *ep != *min_epoch) continue;
+                const bool leaf_only = usesDiskCleanHostLeafOrder(g);
+                const auto rank = group.Index().PeekDiskCommonRank(*host_pool_, disk_cursors_[i], leaf_only);
+                if (!rank || *rank != *min_rank) continue;
                 raw_disk_entries_.clear();
-                group.Index().NextDiskCommonEpoch(*host_pool_, disk_cursors_[i], *min_epoch, raw_disk_entries_);
+                group.Index().NextDiskCommonRank(*host_pool_, disk_cursors_[i], *min_rank, raw_disk_entries_,
+                                                 leaf_only);
                 const bool is_state = store_.GroupIsState(g);
                 for (const PrefixCacheIndex::DiskCommonEntry& entry : raw_disk_entries_) {
                     if (seen_.contains(entry.location)) continue;
                     if (!is_state) {
                         seen_.insert(entry.location);
-                        buffered_.push_back(HostCopyVictim{*min_epoch, {{group.Id(), entry.location}}});
+                        const std::int32_t pos_rank =
+                            (use_slru_ && entry.logical_block_index >= 0) ? -entry.logical_block_index : 0;
+                        buffered_.push_back(HostCopyVictim{
+                            .epoch = min_rank->epoch,
+                            .members = {{group.Id(), entry.location}},
+                            .slru_tier = min_rank->slru_tier,
+                            .position_rank = pos_rank,
+                        });
                         continue;
                     }
-                    // Multi-State boundaries rank by max(unpinned sibling epochs)
-                    // with members ordered by ascending group_id. Defer while any
-                    // sibling has a strictly newer epoch; visiting that newest
-                    // sibling at max_epoch emits the boundary in exact order.
-                    HostCopyVictim copy{*min_epoch, {}};
+                    // Multi-State boundaries rank by max(unpinned sibling
+                    // EvictionRank) with members ordered by ascending group_id.
+                    // Defer while any sibling has a strictly higher rank;
+                    // visiting that sibling at max_rank emits the boundary in
+                    // exact order.
+                    HostCopyVictim copy{.epoch = min_rank->epoch, .members = {}, .slru_tier = min_rank->slru_tier};
                     bool clean = true;
-                    std::uint64_t max_epoch = *min_epoch;
+                    PrefixCacheIndex::EvictionRank max_sibling_rank = *min_rank;
                     store_.ForEachBoundaryKey(*entry.key, 0, [&](std::size_t sg, const CacheKey& sibling) {
                         if (!clean || !store_.GroupIsState(sg)) return;
                         const auto host = store_.Groups()[sg].Index().Inspect(*host_pool_, sibling);
@@ -555,11 +687,16 @@ private:
                             clean = false;
                             return;
                         }
-                        max_epoch = std::max(max_epoch, host->metadata.eviction.last_access_epoch);
+                        const PrefixCacheIndex::EvictionRank sibling_rank{
+                            .slru_tier = host->metadata.eviction.slru_tier,
+                            .epoch = host->metadata.eviction.last_access_epoch,
+                        };
+                        max_sibling_rank = std::max(max_sibling_rank, sibling_rank);
                         copy.members.emplace_back(static_cast<std::uint32_t>(sg), host->location);
                     });
-                    if (!clean || max_epoch > *min_epoch) continue;
-                    copy.epoch = max_epoch;
+                    if (!clean || max_sibling_rank > *min_rank) continue;
+                    copy.epoch = max_sibling_rank.epoch;
+                    copy.slru_tier = max_sibling_rank.slru_tier;
                     std::erase_if(copy.members, [&](const auto& member) { return seen_.contains(member.second); });
                     if (copy.members.empty()) continue;
                     for (const auto& [sg, loc] : copy.members) seen_.insert(loc);
@@ -570,17 +707,22 @@ private:
                 std::ranges::sort(buffered_, HostCopyOlder);
             }
         }
-        return true;
     }
 
     const CacheStore& store_;
     const BlockPool* host_pool_;
     const BlockPool* disk_pool_;
+    bool use_slru_{false};
+    bool enforce_prefix_closure_{false};
     Stage stage_;
     static constexpr std::size_t kInlineScratchBytes = 4 * 1024;
     alignas(std::max_align_t) std::byte scratch_buf_[kInlineScratchBytes];
     std::pmr::monotonic_buffer_resource scratch_{scratch_buf_, sizeof(scratch_buf_)};
     FlatHashSet<CacheBlockLocation> seen_{&scratch_};
+    FlatHashSet<CacheBlockLocation> taken_recorded_{&scratch_};
+    FlatHashMap<const BoundaryTree::Node*, std::int32_t> remaining_host_entries_{&scratch_};
+    FlatHashMap<const BoundaryTree::Node*, std::int32_t> remaining_host_children_{&scratch_};
+    std::vector<HostCopyVictim> disk_clean_unlocked_;
     std::vector<HostCopyVictim> buffered_;
     std::size_t buffered_index_{0};
     bool kv_dup_initialized_{false};
@@ -599,6 +741,12 @@ HostCopyCursor& HostCopyCursor::operator=(HostCopyCursor&&) noexcept = default;
 
 std::optional<HostCopyVictim> HostCopyCursor::Next() {
     return state_ ? state_->Next() : std::nullopt;
+}
+
+void HostCopyCursor::NotifyTaken(std::uint32_t group_id, CacheBlockLocation location) {
+    if (state_) {
+        state_->NotifyTaken(group_id, location);
+    }
 }
 
 std::vector<HostCopyVictim> HostCopiesBeforeDirty(const CacheStore& store) {
@@ -661,6 +809,12 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     std::int64_t removals_until_fit = shadow.RemovalShortfall(block_demands);
     if (removals_until_fit == 0) {
         return HostPlacementPlan{.num_placed = segments.size()};
+    }
+    if (store_.UsesSlru() && store_.NumStateGroups() == 0 && store_.HasPrefixClosedGroups() &&
+        !store_.Boundaries().HasDeadOrGapNodes() && std::ranges::all_of(store_.Groups(), [](const CacheGroup& group) {
+            return group.Spec().replayable || group.Matcher().IsPrefixClosed();
+        })) {
+        return planPureKvSlruHostSegments(group_ids, buckets, segments, block_demands, shadow, removals_until_fit);
     }
     // These snapshots and indexes live for one plan only. Allocate their
     // nodes together and release them after producing the owning result.
@@ -1345,6 +1499,445 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         victim.required = false;
         for (const BoundaryTree::Node* node : victim.nodes_with_page_taken) {
             pages_taken.Erase(node);
+        }
+    }
+
+    HostPlacementPlan plan{.num_placed = num_placed_segments};
+    for (const Victim& victim : victims) {
+        if (!victim.required) {
+            continue;
+        }
+        for (const auto& [group_id, location] : victim.members) {
+            plan.victims.push_back(
+                HostPlacementPlan::Victim{.group_id = group_id, .location = location, .reason = victim.reason});
+        }
+    }
+    return plan;
+}
+
+HostCache::HostPlacementPlan HostCache::planPureKvSlruHostSegments(std::span<const std::uint32_t> group_ids,
+                                                                   std::span<const std::int32_t> buckets,
+                                                                   std::span<const HostSegmentRows> segments,
+                                                                   std::vector<BlockPlacementDemand>& block_demands,
+                                                                   ShadowOccupancy& shadow,
+                                                                   std::int64_t removals_until_fit) const {
+    const BlockPool* host_pool = store_.HostPool();
+    const BlockPool* disk_pool = store_.DiskPool();
+    std::pmr::monotonic_buffer_resource scratch;
+    std::size_t num_placed_segments = segments.size();
+
+    struct Victim {
+        std::vector<std::pair<std::uint32_t, CacheBlockLocation>> members{};
+        const BoundaryTree::Node* node_with_page_taken{nullptr};
+        const BoundaryTree::Node* nearest_untaken_page{nullptr};
+        CacheEvictor::HostEvictionCounts CacheEvictor::HostEvictionStats::*reason{nullptr};
+        bool required{true};
+    };
+    struct LeafVictim {
+        const BoundaryTree::Node* node{nullptr};
+        std::uint8_t slru_tier{0};
+        std::uint64_t epoch{0};
+        std::int32_t boundary_tokens{0};
+        CacheBlockLocation first_location;
+        std::vector<std::pair<std::uint32_t, CacheBlockLocation>> members{};
+
+        PrefixCacheIndex::EvictionRank Rank() const noexcept { return {.slru_tier = slru_tier, .epoch = epoch}; }
+    };
+    const auto leaf_older = [](const LeafVictim& lhs, const LeafVictim& rhs) {
+        return std::tuple{lhs.slru_tier, lhs.epoch, -lhs.boundary_tokens, lhs.first_location.lcm_block_id,
+                          lhs.first_location.slot_index} < std::tuple{rhs.slru_tier, rhs.epoch, -rhs.boundary_tokens,
+                                                                      rhs.first_location.lcm_block_id,
+                                                                      rhs.first_location.slot_index};
+    };
+    const auto leaf_after = [&](const LeafVictim& lhs, const LeafVictim& rhs) { return leaf_older(rhs, lhs); };
+
+    std::vector<Victim> victims;
+    FlatHashSet<CacheBlockLocation> taken{&scratch};
+    FlatHashSet<const BoundaryTree::Node*> pages_taken{&scratch};
+    FlatHashMap<const BoundaryTree::Node*, std::int32_t> remaining_host_entries{&scratch};
+    FlatHashMap<const BoundaryTree::Node*, std::int32_t> remaining_host_children{&scratch};
+    std::vector<const BoundaryTree::Node*> newly_exposed_parents;
+    std::vector<std::pair<std::uint32_t, CacheBlockLocation>> taken_before_clean;
+
+    const auto fits_after_removals = [&] {
+        if (removals_until_fit == 0) {
+            removals_until_fit = shadow.RemovalShortfall(block_demands);
+        }
+        return removals_until_fit == 0;
+    };
+    const auto take_location = [&](std::uint32_t group_id, CacheBlockLocation location) {
+        shadow.Remove(group_id, location);
+        if (removals_until_fit > 0) {
+            --removals_until_fit;
+        }
+    };
+    const auto record_taken_location = [&](std::uint32_t group_id, CacheBlockLocation location) {
+        const BoundaryTree::Node* node = store_.Groups()[group_id].Index().BoundaryOf(*host_pool, location);
+        if (node == nullptr) {
+            return;
+        }
+        std::int32_t& rem_entries = *remaining_host_entries.TryEmplace(node, node->Entries(BoundaryTree::kHost)).first;
+        if (rem_entries > 0) {
+            --rem_entries;
+        }
+        const BoundaryTree::Node* emptied = node;
+        while (emptied != nullptr &&
+               *remaining_host_entries.TryEmplace(emptied, emptied->Entries(BoundaryTree::kHost)).first == 0 &&
+               emptied->PendingHostStores() == 0 && emptied->parent != nullptr && emptied->parent->OnHost()) {
+            const BoundaryTree::Node* parent = emptied->parent;
+            std::int32_t& rem_children = *remaining_host_children.TryEmplace(parent, parent->children_on_host).first;
+            if (rem_children == 0) {
+                break;
+            }
+            --rem_children;
+            if (rem_children != 0) {
+                break;
+            }
+            const std::int32_t parent_rem_entries =
+                *remaining_host_entries.TryEmplace(parent, parent->Entries(BoundaryTree::kHost)).first;
+            if (parent_rem_entries > 0) {
+                newly_exposed_parents.push_back(parent);
+                break;
+            }
+            emptied = parent;
+        }
+    };
+    const auto build_leaf_victim = [&](const BoundaryTree::Node& node,
+                                       bool require_all_on_disk) -> std::optional<LeafVictim> {
+        if (pages_taken.contains(&node) || node.PendingHostStores() > 0 || node.PinnedHostEntries() > 0 ||
+            (node.parent != nullptr && node.parent->PendingHostStores() > 0)) {
+            return std::nullopt;
+        }
+        LeafVictim leaf{.node = &node, .boundary_tokens = node.boundary_tokens};
+        bool blocked = false;
+        store_.ForEachClosedBoundaryKey(node, [&](std::size_t g, const CacheKey& key) {
+            if (blocked) {
+                return;
+            }
+            const auto entry = store_.Groups()[g].Index().Inspect(*host_pool, key);
+            if (!entry || taken.contains(entry->location)) {
+                return;
+            }
+            if (entry->pinned || (require_all_on_disk && !entry->has_disk_peer)) {
+                blocked = true;
+                return;
+            }
+            if (leaf.members.empty()) {
+                leaf.first_location = entry->location;
+            }
+            leaf.slru_tier = std::max(leaf.slru_tier, entry->metadata.eviction.slru_tier);
+            leaf.epoch = std::max(leaf.epoch, entry->metadata.eviction.last_access_epoch);
+            leaf.members.emplace_back(store_.Groups()[g].Id(), entry->location);
+        });
+        if (blocked || leaf.members.empty()) {
+            return std::nullopt;
+        }
+        return leaf;
+    };
+
+    // Stage 1: Host leaves complete on Device (`kCoveredByDevice`), discovered
+    // from Device-Host common entries in O(#common_entries) instead of walking
+    // every Host leaf in BoundaryTree::FirstHostLeaf().
+    {
+        struct DeviceCoveredLeaf {
+            const BoundaryTree::Node* node{nullptr};
+            std::uint64_t inv_device_epoch{0};
+            std::int32_t boundary_tokens{0};
+            CacheBlockLocation first_location;
+        };
+        const auto dev_after = [](const DeviceCoveredLeaf& lhs, const DeviceCoveredLeaf& rhs) {
+            return std::tuple{lhs.inv_device_epoch, -lhs.boundary_tokens, lhs.first_location.lcm_block_id,
+                              lhs.first_location.slot_index} > std::tuple{rhs.inv_device_epoch, -rhs.boundary_tokens,
+                                                                          rhs.first_location.lcm_block_id,
+                                                                          rhs.first_location.slot_index};
+        };
+        std::priority_queue<DeviceCoveredLeaf, std::pmr::vector<DeviceCoveredLeaf>, decltype(dev_after)>
+            device_covered_pq{dev_after, std::pmr::vector<DeviceCoveredLeaf>{&scratch}};
+        FlatHashSet<const BoundaryTree::Node*> seen_device_leaves{&scratch};
+        const auto try_enqueue_device_covered = [&](const BoundaryTree::Node* node) {
+            if (node == nullptr || !node->OnHost() || !node->OnDevice() || !seen_device_leaves.insert(node)) {
+                return;
+            }
+            if (store_.DeviceBoundaryResidency(CacheKey{.content_hash = node->hash}, node->tail_tokens) !=
+                CacheStore::BoundaryResidency::kComplete) {
+                return;
+            }
+            std::uint64_t dev_epoch = 0;
+            std::optional<CacheBlockLocation> first_host_loc;
+            store_.ForEachClosedBoundaryKey(*node, [&](std::size_t g, const CacheKey& key) {
+                if (const auto dev = store_.Groups()[g].Index().Inspect(store_.DevicePool(), key)) {
+                    dev_epoch = std::max(dev_epoch, dev->metadata.eviction.last_access_epoch);
+                }
+                if (!first_host_loc) {
+                    if (const auto host = store_.Groups()[g].Index().Inspect(*host_pool, key)) {
+                        if (!taken.contains(host->location)) {
+                            first_host_loc = host->location;
+                        }
+                    }
+                }
+            });
+            if (!first_host_loc) {
+                return;
+            }
+            device_covered_pq.push(DeviceCoveredLeaf{
+                .node = node,
+                .inv_device_epoch = ~dev_epoch,
+                .boundary_tokens = node->boundary_tokens,
+                .first_location = *first_host_loc,
+            });
+        };
+        for (const auto& group : store_.Groups()) {
+            if (group.Spec().replayable) {
+                continue;
+            }
+            PrefixCacheIndex::CommonCursor cursor;
+            while (const auto entry = group.Index().NextCommonRecentEntry(store_.DevicePool(), cursor)) {
+                const BoundaryTree::Node* node = group.Index().BoundaryOf(*host_pool, entry->peer.location);
+                if (node != nullptr && node->children_on_host == 0) {
+                    try_enqueue_device_covered(node);
+                }
+            }
+        }
+        std::vector<const BoundaryTree::Node*> non_dev_exposed_parents;
+        while (!fits_after_removals() && !device_covered_pq.empty()) {
+            const DeviceCoveredLeaf item = device_covered_pq.top();
+            device_covered_pq.pop();
+            auto leaf = build_leaf_victim(*item.node, /*require_all_on_disk=*/false);
+            if (!leaf) {
+                continue;
+            }
+            Victim victim{
+                .members = std::move(leaf->members),
+                .node_with_page_taken = leaf->node,
+                .nearest_untaken_page = leaf->node->parent,
+                .reason = &CacheEvictor::HostEvictionStats::duplicate,
+            };
+            pages_taken.insert(leaf->node);
+            for (const auto& [g, loc] : victim.members) {
+                taken.insert(loc);
+                take_location(g, loc);
+                if (disk_pool != nullptr) {
+                    taken_before_clean.emplace_back(g, loc);
+                }
+                record_taken_location(g, loc);
+            }
+            victims.push_back(std::move(victim));
+            for (const BoundaryTree::Node* parent : newly_exposed_parents) {
+                if (parent->OnDevice() &&
+                    store_.DeviceBoundaryResidency(CacheKey{.content_hash = parent->hash}, parent->tail_tokens) ==
+                        CacheStore::BoundaryResidency::kComplete) {
+                    try_enqueue_device_covered(parent);
+                } else {
+                    non_dev_exposed_parents.push_back(parent);
+                }
+            }
+            newly_exposed_parents.clear();
+        }
+        newly_exposed_parents.insert(newly_exposed_parents.end(), non_dev_exposed_parents.begin(),
+                                     non_dev_exposed_parents.end());
+    }
+
+    // Stage 2: Remaining Device-backed Host KV duplicates (`duplicate_kv`).
+    if (!fits_after_removals()) {
+        VisitHostKvDuplicateCandidates(store_, [&](const HostKvDuplicateCandidate& duplicate) {
+            if (taken.insert(duplicate.location)) {
+                take_location(duplicate.group_id, duplicate.location);
+                if (disk_pool != nullptr) {
+                    taken_before_clean.emplace_back(duplicate.group_id, duplicate.location);
+                }
+                Victim victim;
+                victim.members.emplace_back(duplicate.group_id, duplicate.location);
+                victim.reason = &CacheEvictor::HostEvictionStats::duplicate_kv;
+                victims.push_back(std::move(victim));
+                record_taken_location(duplicate.group_id, duplicate.location);
+            }
+            return !fits_after_removals();
+        });
+    }
+
+    // Stage 3: Disk-clean Host leaves (`kClean`), streamed lazily from
+    // `SlruState::disk_clean_host_leaf_order` via `HostCopyCursor`.
+    if (!fits_after_removals() && disk_pool != nullptr) {
+        bool any_disk_common = false;
+        for (const auto& group : store_.Groups()) {
+            if (group.Index().NumDiskCommonEntries(*host_pool) > 0) {
+                any_disk_common = true;
+                break;
+            }
+        }
+        if (any_disk_common) {
+            HostCopyCursor clean_cursor{store_, /*disk_clean_only=*/true};
+            for (const auto& [g, loc] : taken_before_clean) {
+                clean_cursor.NotifyTaken(g, loc);
+            }
+            while (!fits_after_removals()) {
+                const auto copy = clean_cursor.Next();
+                if (!copy) {
+                    break;
+                }
+                const auto [first_group, first_loc] = copy->members.front();
+                const BoundaryTree::Node* node = store_.Groups()[first_group].Index().BoundaryOf(*host_pool, first_loc);
+                if (node == nullptr || pages_taken.contains(node) ||
+                    node->DiskHostPairs() < node->Entries(BoundaryTree::kHost)) {
+                    continue;
+                }
+                auto leaf = build_leaf_victim(*node, /*require_all_on_disk=*/true);
+                if (!leaf) {
+                    continue;
+                }
+                const PrefixCacheIndex::EvictionRank copy_rank{.slru_tier = copy->slru_tier, .epoch = copy->epoch};
+                if (leaf->Rank() > copy_rank) {
+                    continue;
+                }
+                Victim victim{
+                    .members = std::move(leaf->members),
+                    .node_with_page_taken = leaf->node,
+                    .nearest_untaken_page = leaf->node->parent,
+                    .reason = &CacheEvictor::HostEvictionStats::clean,
+                };
+                pages_taken.insert(leaf->node);
+                for (const auto& [g, loc] : victim.members) {
+                    taken.insert(loc);
+                    take_location(g, loc);
+                    clean_cursor.NotifyTaken(g, loc);
+                    record_taken_location(g, loc);
+                }
+                victims.push_back(std::move(victim));
+            }
+        }
+    }
+
+    // Stage 4: Dirty Host-only leaves (`kHostOnly`), streamed lazily in
+    // O(K log N) from `SlruState::host_leaf_order` with lazy parent exposure.
+    if (!fits_after_removals()) {
+        CacheEvictionCandidates leaf_candidates =
+            CacheEvictionCandidates::ForHostLeaves(store_.Groups(), *host_pool, CheckpointAging{});
+        const CacheEvictionCandidates::LocationSet empty_locations{&scratch};
+        const auto is_taken = [&](CacheBlockLocation loc) { return taken.contains(loc); };
+        FlatHashSet<const BoundaryTree::Node*> pushed_unlocked{&scratch};
+        std::vector<LeafVictim> unlocked;
+        std::optional<LeafVictim> buffered_leaf;
+
+        while (!fits_after_removals()) {
+            if (!newly_exposed_parents.empty()) {
+                for (const BoundaryTree::Node* parent : newly_exposed_parents) {
+                    if (parent == nullptr || pages_taken.contains(parent) || !parent->OnHost() ||
+                        !pushed_unlocked.insert(parent)) {
+                        continue;
+                    }
+                    if (auto leaf = build_leaf_victim(*parent, /*require_all_on_disk=*/false)) {
+                        unlocked.push_back(std::move(*leaf));
+                        std::ranges::push_heap(unlocked, leaf_after);
+                    }
+                }
+                newly_exposed_parents.clear();
+            }
+            if (buffered_leaf && pages_taken.contains(buffered_leaf->node)) {
+                buffered_leaf.reset();
+            }
+            while (!unlocked.empty() && pages_taken.contains(unlocked.front().node)) {
+                std::ranges::pop_heap(unlocked, leaf_after);
+                unlocked.pop_back();
+            }
+            if (!buffered_leaf) {
+                const PrefixCacheIndex::EvictionRank limit =
+                    unlocked.empty()
+                        ? PrefixCacheIndex::EvictionRank{.slru_tier = 1,
+                                                         .epoch = std::numeric_limits<std::uint64_t>::max()}
+                        : unlocked.front().Rank();
+                while (true) {
+                    const auto candidate = leaf_candidates.NextUpToRank(limit, {}, taken, empty_locations, is_taken);
+                    if (!candidate) {
+                        break;
+                    }
+                    if (taken.contains(candidate->location)) {
+                        continue;
+                    }
+                    const BoundaryTree::Node* node =
+                        store_.Groups()[candidate->group_id].Index().BoundaryOf(*host_pool, candidate->location);
+                    if (node == nullptr || pages_taken.contains(node) || node->PendingHostStores() > 0 ||
+                        node->PinnedHostEntries() > 0 ||
+                        (node->parent != nullptr && node->parent->PendingHostStores() > 0)) {
+                        continue;
+                    }
+                    if (node->Entries(BoundaryTree::kHost) == 1) {
+                        LeafVictim leaf{
+                            .node = node,
+                            .slru_tier = candidate->slru_tier,
+                            .epoch = candidate->last_access_epoch,
+                            .boundary_tokens = node->boundary_tokens,
+                            .first_location = candidate->location,
+                        };
+                        leaf.members.emplace_back(candidate->group_id, candidate->location);
+                        buffered_leaf = std::move(leaf);
+                        break;
+                    }
+                    auto leaf = build_leaf_victim(*node, /*require_all_on_disk=*/false);
+                    if (!leaf || leaf->Rank() > candidate->Rank()) {
+                        continue;
+                    }
+                    buffered_leaf = std::move(*leaf);
+                    break;
+                }
+            }
+            if (!buffered_leaf && unlocked.empty()) {
+                break;
+            }
+            LeafVictim chosen;
+            if (buffered_leaf && (unlocked.empty() || leaf_older(*buffered_leaf, unlocked.front()))) {
+                chosen = std::move(*buffered_leaf);
+                buffered_leaf.reset();
+            } else {
+                std::ranges::pop_heap(unlocked, leaf_after);
+                chosen = std::move(unlocked.back());
+                unlocked.pop_back();
+            }
+            Victim victim{
+                .members = std::move(chosen.members),
+                .node_with_page_taken = chosen.node,
+                .nearest_untaken_page = chosen.node->parent,
+                .reason = &CacheEvictor::HostEvictionStats::lru,
+            };
+            pages_taken.insert(chosen.node);
+            for (const auto& [g, loc] : victim.members) {
+                taken.insert(loc);
+                take_location(g, loc);
+                record_taken_location(g, loc);
+            }
+            victims.push_back(std::move(victim));
+        }
+    }
+
+    // Whole segments go, the last first, while the rest cannot fit.
+    while (!shadow.Fits(block_demands)) {
+        _assert(num_placed_segments > 0, "a batch without rows always fits");
+        --num_placed_segments;
+        const HostSegmentRows& dropped = segments[num_placed_segments];
+        for (std::size_t row = dropped.first_row; row < dropped.past_end_row; ++row) {
+            --block_demands[group_ids[row]].blocks_by_bucket[static_cast<std::size_t>(buckets[row])];
+        }
+    }
+
+    // Return each victim the placed segments can do without, newest first
+    // and whole; one whose nearest untaken page a later victim took stays
+    // gone, or the Host would keep a page without its parent.
+    for (std::size_t v = victims.size(); v > 0; --v) {
+        Victim& victim = victims[v - 1];
+        if (victim.nearest_untaken_page != nullptr && pages_taken.contains(victim.nearest_untaken_page)) {
+            continue;
+        }
+        for (const auto& [group_id, location] : victim.members) {
+            shadow.Restore(group_id, location);
+        }
+        if (!shadow.Fits(block_demands)) {
+            for (const auto& [group_id, location] : victim.members) {
+                shadow.Remove(group_id, location);
+            }
+            continue;
+        }
+        victim.required = false;
+        if (victim.node_with_page_taken != nullptr) {
+            pages_taken.Erase(victim.node_with_page_taken);
         }
     }
 

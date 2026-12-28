@@ -537,6 +537,25 @@ def test_slru_validation_rules():
                 "0",
             ]
         )
+    shared_l2_json = (
+        '{"owner_address": "tcp://127.0.0.1:5555", '
+        '"device_names": ["mlx5_0"], '
+        '"read_workers": 1, "write_workers": 1, '
+        '"request_timeout_ms": 5000, "connect_timeout_ms": 5000, '
+        '"scheduler": {"max_writes_in_flight": 4, "max_keys_per_write": 64}}'
+    )
+    with pytest.raises(ValueError, match="shared L2 owner"):
+        prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--disable-kvstore",
+                "--shared-l2-config",
+                shared_l2_json,
+                "--prefix-cache-evict-policy",
+                "slru",
+            ]
+        )
 
 
 @pytest.mark.parametrize(

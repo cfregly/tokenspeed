@@ -168,11 +168,23 @@ SharedL2WriteOperation TierTransferManager::startSharedL2Write(StoreSources sour
             return (checkpoint.tail ? checkpoint.tail->hash : ContentHash{checkpoint.prefix_hashes.back()}) == hash;
         });
     };
+    std::unordered_set<ContentHash> linked_hashes;
     for (std::size_t i = 0; i < sources.keys.size(); ++i) {
         const CacheKey& key = sources.keys[i];
         write.device_blocks.push_back(coordinator_.Allocator(static_cast<std::int32_t>(key.group_id))
                                           .ResolveCacheBlockId(*sources.device_block_refs[i]));
         ++stats.blocks[key.group_id];
+        if (linked_hashes.insert(key.content_hash).second) {
+            if (const BoundaryTree::Node* node = coordinator_.Store().Boundaries().Find(key.content_hash);
+                node != nullptr && node->boundary_tokens > 0) {
+                write.prefix_links.push_back(BoundaryLink{
+                    .hash = node->hash,
+                    .parent_hash = node->parent != nullptr ? node->parent->hash : ContentHash{},
+                    .boundary_tokens = node->boundary_tokens,
+                    .tail_tokens = node->tail_tokens,
+                });
+            }
+        }
         // A checkpoint rides with its State block, once per
         // write: the owner records it when the block is registered.
         if (!coordinator_.GroupIsState(key.group_id) || write_carries_checkpoint(key.content_hash)) {

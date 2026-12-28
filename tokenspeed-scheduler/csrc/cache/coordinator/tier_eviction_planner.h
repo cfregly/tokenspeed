@@ -84,7 +84,9 @@ public:
           tier_{tier},
           enforce_host_prefix_closure_{tier == CacheTier::kHost && store.UsesSlru() && store.HasPrefixClosedGroups()},
           aging_{history.CheckpointAgingFor(tier)},
-          candidates_{store.Groups(), pool, aging_} {}
+          candidates_{enforce_host_prefix_closure_
+                          ? CacheEvictionCandidates::ForHostLeaves(store.Groups(), pool, aging_)
+                          : CacheEvictionCandidates{store.Groups(), pool, aging_}} {}
     virtual ~TierEvictionPlanner() = default;
     TierEvictionPlanner(const TierEvictionPlanner&) = delete;
     TierEvictionPlanner& operator=(const TierEvictionPlanner&) = delete;
@@ -94,9 +96,15 @@ public:
     // Counts an entry as gone in the shadow (a victim a caller chose).
     void Seed(std::uint32_t group_id, CacheBlockLocation location) {
         takeLocation(group_id, location);
-        if (enforce_host_prefix_closure_ && groups_[group_id].Matcher().IsPrefixClosed()) {
-            if (const BoundaryTree::Node* node = groups_[group_id].Index().BoundaryOf(pool_, location)) {
-                seeded_closed_nodes_.insert(node);
+        if (enforce_host_prefix_closure_) {
+            seeded_locations_.emplace_back(group_id, location);
+            if (copy_cursor_) {
+                copy_cursor_->NotifyTaken(group_id, location);
+            }
+            if (groups_[group_id].Matcher().IsPrefixClosed()) {
+                if (const BoundaryTree::Node* node = groups_[group_id].Index().BoundaryOf(pool_, location)) {
+                    seeded_closed_nodes_.insert(node);
+                }
             }
         }
     }
@@ -196,6 +204,7 @@ public:
             for (const Member& m : it->members) {
                 const BoundaryTree::Node* node = groups_[m.group_id].Index().BoundaryOf(pool_, m.location);
                 if (node != nullptr && node->parent != nullptr &&
+                    !store_.Boundaries().DeviceKvPageExtendsPrefix(*node->parent) &&
                     (evicted_closed_nodes.contains(node->parent) || seeded_closed_nodes_.contains(node->parent))) {
                     parent_evicted = true;
                     break;
@@ -228,7 +237,7 @@ public:
                     .parent_candidates = plan_.TouchedParents()};
         }
         return {.group_scans = candidates_.GroupScans(),
-                .block_candidates = candidates_.ScannedCandidates(),
+                .block_candidates = candidates_.ScannedCandidates() + unlocked_candidates_,
                 .parent_candidates = plan_.TouchedParents()};
     }
 
@@ -250,22 +259,24 @@ private:
         return CacheEvictionCandidates::Before(rhs, lhs);
     }
 
-    bool hasUntakenHostChildren(const BoundaryTree::Node* node) const {
-        if (node == nullptr) {
-            return false;
-        }
-        const std::int32_t* remaining = remaining_host_children_.Find(node);
-        return (remaining != nullptr ? *remaining : node->children_on_host) > 0;
-    }
-
-    void deferCandidate(const BoundaryTree::Node* node, const CacheEvictionCandidates::Candidate& candidate) {
-        if (std::size_t* bucket = deferred_index_.Find(node)) {
-            deferred_buckets_[*bucket].push_back(candidate);
-            return;
-        }
-        const std::size_t bucket = deferred_buckets_.size();
-        deferred_index_.TryEmplace(node, bucket);
-        deferred_buckets_.push_back({candidate});
+    // Exposes a closed-group Host parent whose last Host child just left in the
+    // shadow plan, pushing its unpinned closed-group Host entries into `unlocked_`.
+    void unlockClosedParent(const BoundaryTree::Node* parent) {
+        store_.ForEachClosedBoundaryKey(*parent, [&](std::size_t g, const CacheKey& key) {
+            const CacheGroup& group = groups_[g];
+            const std::optional<CacheBlockLocation> loc = group.Index().LocationOf(pool_, key);
+            if (!loc || taken_.contains(*loc)) {
+                return;
+            }
+            const std::optional<PrefixCacheIndex::EvictionCandidate> entry =
+                group.Index().UnpinnedCandidateAt(pool_, *loc);
+            if (!entry) {
+                return;
+            }
+            unlocked_.push_back(CacheEvictionCandidates::MakeCandidate(group, *entry));
+            std::ranges::push_heap(unlocked_, candidateAfter);
+            ++unlocked_candidates_;
+        });
     }
 
     void takeLocation(std::uint32_t group_id, CacheBlockLocation location) {
@@ -285,14 +296,10 @@ private:
         if (rem_entries == 0 && node->PendingHostStores() == 0 && node->parent != nullptr) {
             const BoundaryTree::Node* parent = node->parent;
             std::int32_t& rem_children = *remaining_host_children_.TryEmplace(parent, parent->children_on_host).first;
-            if (rem_children > 0 && --rem_children == 0) {
-                if (const std::size_t* bucket = deferred_index_.Find(parent)) {
-                    for (const CacheEvictionCandidates::Candidate& c : deferred_buckets_[*bucket]) {
-                        unlocked_.push_back(c);
-                        std::ranges::push_heap(unlocked_, candidateAfter);
-                    }
-                    deferred_buckets_[*bucket].clear();
-                    deferred_index_.Erase(parent);
+            if (rem_children > 0) {
+                --rem_children;
+                if (rem_children == 0) {
+                    newly_exposed_parents_.push_back(parent);
                 }
             }
         }
@@ -303,6 +310,12 @@ private:
         const auto is_taken = [&](CacheBlockLocation location) { return taken_.contains(location); };
         if (!enforce_host_prefix_closure_) {
             return candidates_.Next({}, taken_, no_request_reclaims, is_taken);
+        }
+        if (!newly_exposed_parents_.empty()) {
+            for (const BoundaryTree::Node* parent : newly_exposed_parents_) {
+                unlockClosedParent(parent);
+            }
+            newly_exposed_parents_.clear();
         }
         while (true) {
             if (buffered_candidate_ &&
@@ -333,14 +346,6 @@ private:
                     if (skip_victim && skip_victim(candidate->group_id, candidate->location)) {
                         continue;
                     }
-                    if (groups_[candidate->group_id].Matcher().IsPrefixClosed()) {
-                        const BoundaryTree::Node* node =
-                            groups_[candidate->group_id].Index().BoundaryOf(pool_, candidate->location);
-                        if (hasUntakenHostChildren(node)) {
-                            deferCandidate(node, *candidate);
-                            continue;
-                        }
-                    }
                     buffered_candidate_ = *candidate;
                     break;
                 }
@@ -364,6 +369,9 @@ private:
         copies_initialized_ = true;
         if (tier_ == CacheTier::kHost && store_.DiskPool() != nullptr && store_.HostPool() != nullptr) {
             copy_cursor_ = std::make_unique<HostCopyCursor>(store_);
+            for (const auto& [group_id, location] : seeded_locations_) {
+                copy_cursor_->NotifyTaken(group_id, location);
+            }
         }
     }
 
@@ -410,10 +418,11 @@ private:
     // Host SLRU prefix-closure state (empty when enforce_host_prefix_closure_ is false).
     FlatHashMap<const BoundaryTree::Node*, std::int32_t> remaining_host_entries_{&scratch_};
     FlatHashMap<const BoundaryTree::Node*, std::int32_t> remaining_host_children_{&scratch_};
-    FlatHashMap<const BoundaryTree::Node*, std::size_t> deferred_index_{&scratch_};
     FlatHashSet<const BoundaryTree::Node*> seeded_closed_nodes_{&scratch_};
-    std::vector<std::vector<CacheEvictionCandidates::Candidate>> deferred_buckets_;
+    std::vector<std::pair<std::uint32_t, CacheBlockLocation>> seeded_locations_;
+    std::vector<const BoundaryTree::Node*> newly_exposed_parents_;
     std::vector<CacheEvictionCandidates::Candidate> unlocked_;
+    std::size_t unlocked_candidates_{0};
     std::optional<CacheEvictionCandidates::Candidate> buffered_candidate_;
     std::vector<VictimSet> victims_;
 };

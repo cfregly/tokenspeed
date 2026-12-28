@@ -60,6 +60,7 @@ struct SharedL2LookupView;
 struct SharedL2AnswerView;
 struct SharedL2ProxyBlockView;
 struct SharedL2CheckpointView;
+struct SharedL2PrefixLinkView;
 struct SharedL2OpView;
 struct SharedL2ReservationView;
 struct SharedL2PoolStatsView;
@@ -178,7 +179,8 @@ SharedL2ReservationView shared_l2_pool_reserve(tokenspeed::SharedL2Pool& pool, s
                                                rust::Slice<const StorageKeyView> keys,
                                                rust::Slice<const std::int32_t> buckets);
 void shared_l2_pool_commit(tokenspeed::SharedL2Pool& pool, std::uint64_t client, std::uint64_t ticket,
-                           rust::Slice<const SharedL2CheckpointView> checkpoints);
+                           rust::Slice<const SharedL2CheckpointView> checkpoints,
+                           rust::Slice<const SharedL2PrefixLinkView> prefix_links);
 void shared_l2_pool_touch(tokenspeed::SharedL2Pool& pool, rust::Slice<const StorageKeyView> keys);
 void shared_l2_pool_disconnect(tokenspeed::SharedL2Pool& pool, std::uint64_t client);
 bool shared_l2_pool_clear_cache(tokenspeed::SharedL2Pool& pool);

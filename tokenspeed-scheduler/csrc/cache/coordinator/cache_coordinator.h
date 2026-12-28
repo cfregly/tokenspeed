@@ -241,7 +241,8 @@ public:
     // ranking only compares it.
     void CacheWrittenHostBlocks(std::span<CacheBlockRef> blocks, std::span<const CacheKey> keys,
                                 std::span<const CompletedPages> checkpoints,
-                                std::span<const std::uint64_t> access_epochs);
+                                std::span<const std::uint64_t> access_epochs,
+                                std::span<const BoundaryLink> prefix_links);
     // On, the keys of the Device entries prefix hits acquire are collected,
     // for the caller to take once per plan: a shared L2 pool refreshes
     // its copies of them, as a rank's own Host tier refreshes its entries.

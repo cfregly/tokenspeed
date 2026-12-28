@@ -810,9 +810,11 @@ fn the_owner_serves_a_ranks_connection_over_the_pool() {
             tail_hash: String::new(),
             access_epoch: 7,
         }],
+        prefix_links: Vec::new(),
     };
     let (reservation, pages) = rank.reserve(&write).unwrap().unwrap();
-    rank.commit(reservation, &write.checkpoints).unwrap();
+    rank.commit(reservation, &write.checkpoints, &write.prefix_links)
+        .unwrap();
     assert_eq!(rank.reserve(&write).unwrap(), None);
 
     // The longer prompt hits the checkpoint at the pages the write got.

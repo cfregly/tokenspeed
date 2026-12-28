@@ -381,6 +381,20 @@ std::int32_t HostCache::NumPinnedHostCachedBlocks() const {
     return count;
 }
 
+void HostCache::resolveSlruLogicalBlockIndex(const CacheKey& key, BoundaryTree::Node*& node,
+                                             std::int32_t& logical_block_index) {
+    if (logical_block_index >= 0 || store_.GroupIsState(key.group_id)) {
+        return;
+    }
+    node = store_.Boundaries().Find(key.content_hash);
+    if (node != nullptr && node->boundary_tokens > 0) {
+        const std::int32_t span = node->tail_tokens > 0 ? node->tail_tokens : store_.PrefixGranularity();
+        const std::int32_t page_start_tokens = node->boundary_tokens - span;
+        const std::int32_t block_granularity = store_.Geometry()[key.group_id].BlockGranularity();
+        logical_block_index = page_start_tokens / block_granularity + key.page_offset;
+    }
+}
+
 void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
                                std::optional<PrefixCacheIndex::CachedBlockMetadata> inherited_metadata) {
     _assert(store_.HostPool() != nullptr, "CacheHostBlock requires a host pool");
@@ -403,14 +417,8 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
         metadata.eviction.last_access_epoch = history_.IssueAccessEpoch();
     }
     BoundaryTree::Node* node = nullptr;
-    if (metadata.eviction.logical_block_index < 0 && !store_.GroupIsState(key.group_id)) {
-        node = store_.Boundaries().Find(key.content_hash);
-        if (node != nullptr && node->boundary_tokens > 0) {
-            const std::int32_t span = node->tail_tokens > 0 ? node->tail_tokens : store_.PrefixGranularity();
-            const std::int32_t page_start_tokens = node->boundary_tokens - span;
-            const std::int32_t block_granularity = store_.Geometry()[key.group_id].BlockGranularity();
-            metadata.eviction.logical_block_index = page_start_tokens / block_granularity + key.page_offset;
-        }
+    if (store_.UsesSlru()) [[unlikely]] {
+        resolveSlruLogicalBlockIndex(key, node, metadata.eviction.logical_block_index);
     }
     // The entry holds the node of its hash: a store's the node its Device
     // publication linked, while either tier holds the hash; an L3 GET's, or a
@@ -473,7 +481,7 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     }
 }
 
-void HostCache::TouchHostKeys(std::span<const CacheKey> keys) {
+void HostCache::TouchHostKeys(std::span<const CacheKey> keys, bool promote_slru) {
     _assert(store_.HostPool() != nullptr, "TouchHostKeys requires a host pool");
     const std::uint64_t access_epoch = history_.IssueAccessEpoch();
     for (const CacheKey& key : keys) {
@@ -486,7 +494,7 @@ void HostCache::TouchHostKeys(std::span<const CacheKey> keys) {
             continue;
         }
         index.TouchExisting(*store_.HostPool(), std::span{&key, 1}, std::span{&block, 1}, access_epoch,
-                            /*session=*/nullptr, /*promote_slru=*/true);
+                            /*session=*/nullptr, promote_slru);
         // A hit keeps its tail young under the per-prior cap.
         store_.Boundaries().TouchTail(key.content_hash);
     }

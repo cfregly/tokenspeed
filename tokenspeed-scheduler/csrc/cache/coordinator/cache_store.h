@@ -230,6 +230,12 @@ public:
         ForEachBoundaryKeyIn(boundary, tail_tokens, std::views::iota(std::size_t{0}, groups_.size()),
                              std::forward<Visit>(visit));
     }
+    // Visits every prefix-closed group's keys of a boundary node.
+    template <typename Visit>
+    void ForEachClosedBoundaryKey(const BoundaryTree::Node& node, Visit&& visit) const {
+        CacheKey boundary{.content_hash = node.hash};
+        ForEachBoundaryKeyIn(boundary, node.tail_tokens, metadata_.routing_history_groups, std::forward<Visit>(visit));
+    }
 
     // One entry a BoundaryTree node holds on the tier of `pool`: in use when
     // anything beside the index holds its block.
@@ -353,6 +359,7 @@ public:
         // callbacks read. Entry RAII still releases residency afterward.
         checkpoints_.SetPrefixMutationSink(nullptr);
         boundary_tree_.SetDiskGdsObserver({});
+        boundary_tree_.SetHostLeafObserver({});
         checkpoints_.Clear();
         groups_.clear();
     }
