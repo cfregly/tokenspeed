@@ -1264,10 +1264,11 @@ NB_MODULE(tokenspeed_scheduler_ext, m) {
                     throw std::invalid_argument(
                         "SharedL2Pool: checkpoint_retention_requests must be set (0 ranks every entry by its own use)");
                 }
-                new (self)
-                    SharedL2Pool(tokenspeed::MakeSpecsFromConfig(config), config.prefix_granularity,
-                                 config.host_group_packing, num_lcm_blocks, headroom_lcm_blocks,
-                                 *config.checkpoint_retention_requests, config.checkpoint_retention_leaf_distance);
+                const tokenspeed::PrefixCacheEvictionConfig eviction = config.ResolveEvictionConfig();
+                new (self) SharedL2Pool(tokenspeed::MakeSpecsFromConfig(config), config.prefix_granularity,
+                                        config.host_group_packing, num_lcm_blocks, headroom_lcm_blocks,
+                                        *config.checkpoint_retention_requests,
+                                        config.checkpoint_retention_leaf_distance, eviction);
             },
             nb::arg("config"), nb::arg("num_lcm_blocks"), nb::arg("headroom_lcm_blocks"))
         .def(

@@ -100,7 +100,7 @@ public:
     SharedL2Pool(std::span<const CacheGroupSpec> specs, std::int32_t prefix_granularity,
                  std::vector<std::int32_t> host_group_packing, std::int32_t num_lcm_blocks,
                  std::int32_t headroom_lcm_blocks, std::int64_t checkpoint_retention_requests,
-                 std::int32_t checkpoint_retention_leaf_distance);
+                 std::int32_t checkpoint_retention_leaf_distance, PrefixCacheEvictionConfig eviction_config);
     SharedL2Pool(const SharedL2Pool&) = delete;
     SharedL2Pool& operator=(const SharedL2Pool&) = delete;
 

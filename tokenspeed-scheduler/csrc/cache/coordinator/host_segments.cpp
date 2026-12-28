@@ -724,6 +724,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         // loses nothing a prefetch cannot read back (docs/rfcs/0006-disk-tier.md).
         // Keep clean-evictability rules here in sync with `CleanReserveStatus` below.
         bool on_disk{false};
+        // SLRU tier on Host (0 = Probationary, 1 = Protected).
+        std::uint8_t slru_tier{0};
     };
     const BlockPool* disk_pool = store_.DiskPool();
     const auto on_disk = [&](std::size_t group, const CacheKey& key) {
@@ -768,7 +770,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                                                .in_use = entry.pinned,
                                                .last_access_epoch = entry.metadata.eviction.last_access_epoch,
                                                .demoted = evictor_.IsDemotedEntry(entry.metadata),
-                                               .on_disk = on_disk(i, key)});
+                                               .on_disk = on_disk(i, key),
+                                               .slru_tier = entry.metadata.eviction.slru_tier});
                 }
             });
     }
@@ -789,7 +792,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                                                         .in_use = entry->pinned,
                                                         .last_access_epoch = entry->metadata.eviction.last_access_epoch,
                                                         .demoted = false,
-                                                        .on_disk = on_disk(i, key)});
+                                                        .on_disk = on_disk(i, key),
+                                                        .slru_tier = entry->metadata.eviction.slru_tier});
                     }
                 });
             entries.all_loaded = true;
@@ -904,6 +908,8 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
     struct Candidate {
         const BoundaryTree::Node* candidate_node{nullptr};
         VictimClass victim_class{VictimClass::kDead};
+        // SLRU tier on Host (0 = Probationary, 1 = Protected; always 0 under LRU).
+        std::uint8_t slru_tier{0};
         // The epoch above, complemented for kCoveredByDevice so its newest
         // goes first.
         std::uint64_t epoch_sort_key{0};
@@ -911,39 +917,46 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         // An aged checkpoint's own State epoch, which its rank at the cutoff
         // hides; 0 otherwise.
         std::uint64_t aged_epoch{0};
-        std::int32_t boundary_tokens{0};
+        // +boundary_tokens under LRU/State; -boundary_tokens for KV-only SLRU
+        // so equal-epoch 1-shot tail leaves evict before shorter roots.
+        std::int32_t boundary_order{0};
         CacheBlockLocation first_entry_location;
         CacheEvictor::HostEvictionCounts CacheEvictor::HostEvictionStats::*reason{nullptr};
     };
     const auto ranks_after = [](const Candidate& lhs, const Candidate& rhs) {
         return std::tuple{lhs.victim_class,
+                          lhs.slru_tier,
                           lhs.epoch_sort_key,
                           -lhs.aged_distance,
                           lhs.aged_epoch,
-                          lhs.boundary_tokens,
+                          lhs.boundary_order,
                           lhs.first_entry_location.lcm_block_id,
                           lhs.first_entry_location.slot_index} > std::tuple{rhs.victim_class,
+                                                                            rhs.slru_tier,
                                                                             rhs.epoch_sort_key,
                                                                             -rhs.aged_distance,
                                                                             rhs.aged_epoch,
-                                                                            rhs.boundary_tokens,
+                                                                            rhs.boundary_order,
                                                                             rhs.first_entry_location.lcm_block_id,
                                                                             rhs.first_entry_location.slot_index};
     };
     std::priority_queue<Candidate, std::pmr::vector<Candidate>, decltype(ranks_after)> candidates{
         ranks_after, std::pmr::vector<Candidate>{&scratch}};
+    const bool use_slru = store_.UsesSlru();
     const auto add_candidate = [&](const BoundaryTree::Node& node) {
         // A Host-only checkpoint's rank and first location come from State.
         // Read its history only when its class needs it or it becomes a victim.
         std::size_t num_checkpoint_entries = 0;
         std::size_t num_demoted_checkpoint_entries = 0;
         std::uint64_t state_epoch = 0;
+        std::uint8_t state_slru_tier = 0;
         std::optional<CacheBlockLocation> first_entry_location;
         for (const HostEntry& entry : entries_for(node).states) {
             if (!taken.contains(entry.location)) {
                 ++num_checkpoint_entries;
                 num_demoted_checkpoint_entries += entry.demoted ? 1 : 0;
                 state_epoch = std::max(state_epoch, entry.last_access_epoch);
+                state_slru_tier = std::max(state_slru_tier, entry.slru_tier);
                 if (!first_entry_location) {
                     first_entry_location = entry.location;
                 }
@@ -960,9 +973,10 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
         if (!first_entry_location) {
             return;
         }
-        Candidate candidate{.candidate_node = &node,
-                            .boundary_tokens = node.boundary_tokens,
-                            .first_entry_location = *first_entry_location};
+        Candidate candidate{
+            .candidate_node = &node,
+            .boundary_order = (use_slru && num_checkpoint_entries == 0) ? -node.boundary_tokens : node.boundary_tokens,
+            .first_entry_location = *first_entry_location};
         // A Device checkpoint can still need this Host history, especially
         // a window absent on the Device, or other State groups split across
         // tiers. Incomplete Host State alone does not make these entries
@@ -1015,6 +1029,19 @@ HostCache::HostPlacementPlan HostCache::planHostSegments(std::span<const std::ui
                 }
             } else {
                 candidate.epoch_sort_key = *newest_epoch(*store_.HostPool(), node, /*kv_only=*/false);
+            }
+            if (use_slru && candidate.victim_class == VictimClass::kHostOnly) {
+                if (num_checkpoint_entries > 0) {
+                    candidate.slru_tier = state_slru_tier;
+                } else {
+                    std::uint8_t max_tier = 0;
+                    for (const HostEntry& entry : host_entries_of(node)) {
+                        if (!taken.contains(entry.location)) {
+                            max_tier = std::max(max_tier, entry.slru_tier);
+                        }
+                    }
+                    candidate.slru_tier = max_tier;
+                }
             }
             candidate.reason = &CacheEvictor::HostEvictionStats::lru;
             // A checkpoint is judged by its State here, as it ranks; the

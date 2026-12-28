@@ -56,6 +56,10 @@ public:
         // The epoch the candidate ranks at, and its distance when aged.
         std::uint64_t rank_epoch{0};
         std::int32_t aged_distance{0};
+        // SLRU tier on tiers with SLRU enabled: 0 = Probationary, 1 = Protected.
+        std::uint8_t slru_tier{0};
+
+        PrefixCacheIndex::EvictionRank Rank() const noexcept { return {.slru_tier = slru_tier, .epoch = rank_epoch}; }
     };
 
     CacheEvictionCandidates(const std::vector<CacheGroup>& groups, const BlockPool& pool, CheckpointAging aging)
@@ -111,11 +115,12 @@ public:
     std::optional<Candidate> Next(std::span<const Candidate> request_reclaim_candidates,
                                   const LocationSet& protected_locations, const LocationSet& request_reclaim_locations,
                                   const IsSelected& is_selected) {
-        return NextUpTo(std::numeric_limits<std::uint64_t>::max(), request_reclaim_candidates, protected_locations,
-                        request_reclaim_locations, is_selected);
+        return NextUpToRank(
+            PrefixCacheIndex::EvictionRank{.slru_tier = 1, .epoch = std::numeric_limits<std::uint64_t>::max()},
+            request_reclaim_candidates, protected_locations, request_reclaim_locations, is_selected);
     }
 
-    // Next candidate whose rank_epoch does not exceed `max_rank_epoch`;
+    // Next candidate whose rank_epoch does not exceed `max_rank_epoch` (tier 0);
     // nullopt when every remaining source ranks strictly later, without
     // loading epochs past `max_rank_epoch`.
     template <typename IsSelected>
@@ -123,62 +128,80 @@ public:
                                       std::span<const Candidate> request_reclaim_candidates,
                                       const LocationSet& protected_locations,
                                       const LocationSet& request_reclaim_locations, const IsSelected& is_selected) {
+        return NextUpToRank(PrefixCacheIndex::EvictionRank{.slru_tier = 0, .epoch = max_rank_epoch},
+                            request_reclaim_candidates, protected_locations, request_reclaim_locations, is_selected);
+    }
+
+    // Next candidate whose (slru_tier, rank_epoch) does not exceed `max_rank`.
+    template <typename IsSelected>
+    std::optional<Candidate> NextUpToRank(PrefixCacheIndex::EvictionRank max_rank,
+                                          std::span<const Candidate> request_reclaim_candidates,
+                                          const LocationSet& protected_locations,
+                                          const LocationSet& request_reclaim_locations, const IsSelected& is_selected) {
         const Candidate* reclaim_candidate = next_request_reclaim_ < request_reclaim_candidates.size()
                                                  ? &request_reclaim_candidates[next_request_reclaim_]
                                                  : nullptr;
-        const std::uint64_t cached_limit =
-            reclaim_candidate ? std::min(max_rank_epoch, reclaim_candidate->rank_epoch) : max_rank_epoch;
+        const PrefixCacheIndex::EvictionRank cached_limit =
+            reclaim_candidate ? std::min(max_rank, reclaim_candidate->Rank()) : max_rank;
         if (!next_cached_) {
             next_cached_ = nextCached(cached_limit, protected_locations, request_reclaim_locations, is_selected);
         }
-        if (reclaim_candidate && reclaim_candidate->rank_epoch <= max_rank_epoch &&
+        if (reclaim_candidate && reclaim_candidate->Rank() <= max_rank &&
             (!next_cached_ || Before(*reclaim_candidate, *next_cached_))) {
             ++next_request_reclaim_;
             return *reclaim_candidate;
         }
-        if (next_cached_ && next_cached_->rank_epoch <= max_rank_epoch) {
+        if (next_cached_ && next_cached_->Rank() <= max_rank) {
             return std::exchange(next_cached_, std::nullopt);
         }
         return std::nullopt;
     }
 
-    // Lower bound on the next candidate's rank_epoch without loading an index
-    // epoch or aged-distance bucket; nullopt once every source is exhausted.
-    std::optional<std::uint64_t> PeekMinEpoch(std::span<const Candidate> request_reclaim_candidates) {
-        std::optional<std::uint64_t> best;
-        const auto consider = [&](std::uint64_t epoch) {
-            if (!best || epoch < *best) {
-                best = epoch;
+    // Lower bound on the next candidate's (slru_tier, rank_epoch) without
+    // loading an index batch or aged-distance bucket; nullopt once exhausted.
+    std::optional<PrefixCacheIndex::EvictionRank> PeekMinRank(std::span<const Candidate> request_reclaim_candidates) {
+        std::optional<PrefixCacheIndex::EvictionRank> best;
+        const auto consider = [&](PrefixCacheIndex::EvictionRank rank) {
+            if (!best || rank < *best) {
+                best = rank;
             }
         };
         if (next_request_reclaim_ < request_reclaim_candidates.size()) {
-            consider(request_reclaim_candidates[next_request_reclaim_].rank_epoch);
+            consider(request_reclaim_candidates[next_request_reclaim_].Rank());
         }
         if (next_cached_) {
-            consider(next_cached_->rank_epoch);
+            consider(next_cached_->Rank());
             return best;
         }
         for (GroupCursor& group : cursors_) {
             if (group.next_candidate < group.candidates.size()) {
-                consider(group.Current().rank_epoch);
+                consider(group.Current().Rank());
             } else if (!group.index_exhausted) {
-                const auto epoch = peekEpoch(group);
-                if (!epoch) {
+                const auto rank = peekRank(group);
+                if (!rank) {
                     group.index_exhausted = true;
                 } else {
-                    consider(*epoch);
+                    consider(*rank);
                 }
             }
         }
-        if (next_aged_ < aged_.size()) {
-            consider(aged_[next_aged_].first.rank_epoch);
-        } else if (next_aged_distance_ > aged_floor_) {
-            consider(aging_.cutoff_epoch);
+        if (!aged_.empty()) {
+            consider(aged_.front().first.Rank());
+        }
+        if (next_aged_distance_ > aged_floor_) {
+            consider(PrefixCacheIndex::EvictionRank{.slru_tier = 0, .epoch = aging_.cutoff_epoch});
         }
         if (!requeued_.empty()) {
-            consider(requeued_.front().rank_epoch);
+            consider(requeued_.front().Rank());
         }
         return best;
+    }
+
+    // Lower bound on the next candidate's rank_epoch without loading an index
+    // epoch or aged-distance bucket; nullopt once every source is exhausted.
+    std::optional<std::uint64_t> PeekMinEpoch(std::span<const Candidate> request_reclaim_candidates) {
+        const auto rank = PeekMinRank(request_reclaim_candidates);
+        return rank ? std::optional<std::uint64_t>{rank->epoch} : std::nullopt;
     }
 
     static bool Before(const Candidate& lhs, const Candidate& rhs) { return evictionKey(lhs) < evictionKey(rhs); }
@@ -229,9 +252,9 @@ public:
             const auto& index = groups_[group.group_id].Index();
             PrefixCacheIndex::EvictionCursor cursor;
             bool retaining = true;
-            while (const auto epoch = index.PeekEvictionEpoch(pool_, cursor)) {
+            while (const auto rank = index.PeekEvictionRank(pool_, cursor)) {
                 entries.clear();
-                index.NextEvictionEpoch(pool_, cursor, *epoch, entries);
+                index.NextEvictionRank(pool_, cursor, *rank, entries);
                 const auto outcome =
                     enough_capacity(group.group_id, std::span<const PrefixCacheIndex::EvictionCandidate>{entries});
                 PreScanAction action = PreScanAction::kContinue;
@@ -243,7 +266,7 @@ public:
                 if (retaining && !entries.empty()) {
                     if (entries.capacity() <= kMaxRetainedEntries - retained_entries) {
                         retained_entries += entries.capacity();
-                        group.snapshots.push_back(EpochSnapshot{*epoch, std::move(entries)});
+                        group.snapshots.push_back(EpochSnapshot{*rank, std::move(entries)});
                     } else {
                         retaining = false;
                     }
@@ -282,7 +305,6 @@ public:
         aged_floor_ = 0;
         next_aged_distance_ = 0;
         aged_.clear();
-        next_aged_ = 0;
         requeued_.clear();
         if (next_cached_ && isState(next_cached_->group_id)) {
             next_cached_.reset();
@@ -484,52 +506,53 @@ public:
     };
 
 private:
-    // A request release can precede the cache; never inspect a newer epoch.
+    // A request release can precede the cache; never inspect a newer rank.
     template <typename IsSelected>
-    std::optional<Candidate> nextCached(std::uint64_t max_rank_epoch, const LocationSet& protected_locations,
+    std::optional<Candidate> nextCached(PrefixCacheIndex::EvictionRank max_rank, const LocationSet& protected_locations,
                                         const LocationSet& request_reclaim_locations, const IsSelected& is_selected) {
         while (true) {
             const Candidate* best = nullptr;
             GroupCursor* best_group = nullptr;
             enum class Source { kGroup, kAged, kRequeued } source{Source::kGroup};
             const auto consider = [&](const Candidate& candidate, Source from, GroupCursor* group) {
-                if (candidate.rank_epoch <= max_rank_epoch && (best == nullptr || Before(candidate, *best))) {
+                if (candidate.Rank() <= max_rank && (best == nullptr || Before(candidate, *best))) {
                     best = &candidate;
                     source = from;
                     best_group = group;
                 }
             };
             GroupCursor* next_group = nullptr;
-            std::optional<std::uint64_t> next_epoch;
+            std::optional<PrefixCacheIndex::EvictionRank> next_rank;
             for (GroupCursor& group : cursors_) {
                 if (group.next_candidate < group.candidates.size()) {
                     consider(group.Current(), Source::kGroup, &group);
                 } else if (!group.index_exhausted) {
-                    const auto epoch = peekEpoch(group);
-                    if (!epoch) {
+                    const auto rank = peekRank(group);
+                    if (!rank) {
                         group.index_exhausted = true;
-                    } else if (*epoch <= max_rank_epoch && (!next_epoch || *epoch < *next_epoch)) {
-                        next_epoch = epoch;
+                    } else if (*rank <= max_rank && (!next_rank || *rank < *next_rank)) {
+                        next_rank = rank;
                         next_group = &group;
                     }
                 }
             }
-            if (next_aged_ < aged_.size()) {
-                consider(aged_[next_aged_].first, Source::kAged, nullptr);
+            if (!aged_.empty()) {
+                consider(aged_.front().first, Source::kAged, nullptr);
             }
             if (!requeued_.empty()) {
                 consider(requeued_.front(), Source::kRequeued, nullptr);
             }
-            // Read complete equal epochs before applying policy tie-breaks.
-            if (next_group != nullptr && (best == nullptr || *next_epoch <= best->rank_epoch)) {
-                loadEpoch(*next_group, *next_epoch, protected_locations, request_reclaim_locations);
+            // Read complete equal ranks before applying policy tie-breaks.
+            if (next_group != nullptr && (best == nullptr || *next_rank <= best->Rank())) {
+                loadRank(*next_group, *next_rank, protected_locations, request_reclaim_locations);
                 continue;
             }
             // Each distance's aged checkpoints are read once those of every
-            // larger distance are gone.
-            if (next_aged_distance_ > aged_floor_ && aging_.cutoff_epoch <= max_rank_epoch &&
-                (best == nullptr || best->rank_epoch > aging_.cutoff_epoch ||
-                 (best->rank_epoch == aging_.cutoff_epoch && best->aged_distance < next_aged_distance_))) {
+            // larger distance in tier 0 are gone.
+            const PrefixCacheIndex::EvictionRank aged_rank{.slru_tier = 0, .epoch = aging_.cutoff_epoch};
+            if (next_aged_distance_ > aged_floor_ && aged_rank <= max_rank &&
+                (best == nullptr || best->Rank() > aged_rank ||
+                 (best->Rank() == aged_rank && best->aged_distance < next_aged_distance_))) {
                 loadAgedDistance(protected_locations, request_reclaim_locations);
                 continue;
             }
@@ -546,7 +569,9 @@ private:
                     return candidate;
                 }
                 case Source::kAged: {
-                    const auto [candidate, hash] = aged_[next_aged_++];
+                    std::ranges::pop_heap(aged_, agedAfter);
+                    const auto [candidate, hash] = aged_.back();
+                    aged_.pop_back();
                     // Descendants the plan took can bring this within the leaf distance.
                     if (aging_.tree->StaysAged(*hash, aging_.tier, [&](const ContentHash& descendant) {
                             return checkpointRemoved(descendant, is_selected);
@@ -580,14 +605,16 @@ private:
 
     // The evictionKey fields before (boundary_tier, position_rank): the
     // radix path of Sort requires every candidate to share them.
-    static std::tuple<std::uint64_t, std::int32_t, std::uint64_t> rankPrefix(const Candidate& candidate) {
-        return std::tuple{candidate.rank_epoch, -candidate.aged_distance, candidate.last_access_epoch};
+    static std::tuple<std::uint8_t, std::uint64_t, std::int32_t, std::uint64_t> rankPrefix(const Candidate& candidate) {
+        return std::tuple{candidate.slru_tier, candidate.rank_epoch, -candidate.aged_distance,
+                          candidate.last_access_epoch};
     }
-    static std::tuple<std::uint64_t, std::int32_t, std::uint64_t, BoundaryTier, std::int64_t, std::uint32_t,
-                      std::int32_t, std::int32_t>
+    static std::tuple<std::uint8_t, std::uint64_t, std::int32_t, std::uint64_t, BoundaryTier, std::int64_t,
+                      std::uint32_t, std::int32_t, std::int32_t>
     evictionKey(const Candidate& candidate) {
-        const auto [rank_epoch, aged_order, last_access_epoch] = rankPrefix(candidate);
-        return std::tuple{rank_epoch,
+        const auto [slru_tier, rank_epoch, aged_order, last_access_epoch] = rankPrefix(candidate);
+        return std::tuple{slru_tier,
+                          rank_epoch,
                           aged_order,
                           last_access_epoch,
                           candidate.boundary_tier,
@@ -597,6 +624,10 @@ private:
                           candidate.location.slot_index};
     }
     static bool after(const Candidate& lhs, const Candidate& rhs) { return Before(rhs, lhs); }
+    static bool agedAfter(const std::pair<Candidate, const ContentHash*>& lhs,
+                          const std::pair<Candidate, const ContentHash*>& rhs) {
+        return Before(rhs.first, lhs.first);
+    }
 
     // A stable LSD radix sort by (boundary_tier, position_rank) for
     // candidates that share every evictionKey field before those (rankPrefix)
@@ -681,7 +712,8 @@ private:
                                    const PrefixCacheIndex::EvictionMetadata* metadata) {
         Candidate candidate{.last_access_epoch = metadata ? metadata->last_access_epoch : 0,
                             .location = location,
-                            .group_id = group_id};
+                            .group_id = group_id,
+                            .slru_tier = metadata ? metadata->slru_tier : std::uint8_t{0}};
         candidate.rank_epoch = candidate.last_access_epoch;
         const std::int32_t position = metadata ? metadata->logical_block_index : -1;
         const CacheBoundaryKind kind = metadata ? metadata->boundary_kind : CacheBoundaryKind::kChunk;
@@ -715,7 +747,7 @@ private:
     }
 
     struct EpochSnapshot {
-        std::uint64_t epoch;
+        PrefixCacheIndex::EvictionRank rank;
         std::vector<PrefixCacheIndex::EvictionCandidate> entries;
     };
 
@@ -733,13 +765,13 @@ private:
         std::size_t next_snapshot{0};
     };
 
-    std::optional<std::uint64_t> peekEpoch(GroupCursor& group) const {
-        if (group.next_snapshot < group.snapshots.size()) return group.snapshots[group.next_snapshot].epoch;
-        return groups_[group.group_id].Index().PeekEvictionEpoch(pool_, group.index_cursor);
+    std::optional<PrefixCacheIndex::EvictionRank> peekRank(GroupCursor& group) const {
+        if (group.next_snapshot < group.snapshots.size()) return group.snapshots[group.next_snapshot].rank;
+        return groups_[group.group_id].Index().PeekEvictionRank(pool_, group.index_cursor);
     }
 
-    void loadEpoch(GroupCursor& group, std::uint64_t epoch, const LocationSet& protected_locations,
-                   const LocationSet& request_reclaim_locations) {
+    void loadRank(GroupCursor& group, PrefixCacheIndex::EvictionRank rank, const LocationSet& protected_locations,
+                  const LocationSet& request_reclaim_locations) {
         group.started = true;
         group.candidates.clear();
         group.next_candidate = 0;
@@ -747,13 +779,13 @@ private:
         const auto& index = groups_[group.group_id].Index();
         if (group.next_snapshot < group.snapshots.size()) {
             auto& snapshot = group.snapshots[group.next_snapshot++];
-            _assert(snapshot.epoch == epoch, "the replay preserves complete epoch order");
+            _assert(snapshot.rank == rank, "the replay preserves complete rank order");
             epoch_scratch_ = std::move(snapshot.entries);
             if (group.next_snapshot == group.snapshots.size()) {
-                index.SeekAfterEvictionEpoch(pool_, group.index_cursor, epoch);
+                index.SeekAfterEvictionRank(pool_, group.index_cursor, rank);
             }
         } else {
-            index.NextEvictionEpoch(pool_, group.index_cursor, epoch, epoch_scratch_);
+            index.NextEvictionRank(pool_, group.index_cursor, rank, epoch_scratch_);
         }
         scanned_candidates_ += epoch_scratch_.size();
         group.candidates.reserve(epoch_scratch_.size());
@@ -769,11 +801,11 @@ private:
     }
 
     // The unpinned State entries of the next distance's aged checkpoints,
-    // as loadEpoch skips them.
+    // as loadRank skips them. Kept as a min-heap so tier-1 aged entries are
+    // retained when a smaller distance's tier-0 aged entries load ahead of them.
     void loadAgedDistance(const LocationSet& protected_locations, const LocationSet& request_reclaim_locations) {
         const std::int32_t distance = next_aged_distance_--;
-        aged_.clear();
-        next_aged_ = 0;
+        const std::size_t added_before = aged_.size();
         aging_.tree->ForEachAged(aging_.tier, distance, [&](const ContentHash& hash) {
             for (std::uint32_t group_id = 0; group_id < groups_.size(); ++group_id) {
                 if (!isState(group_id)) {
@@ -791,10 +823,10 @@ private:
                 candidate.rank_epoch = aging_.cutoff_epoch;
                 candidate.aged_distance = distance;
                 aged_.emplace_back(candidate, &hash);
+                std::ranges::push_heap(aged_, agedAfter);
             }
         });
-        scanned_candidates_ += aged_.size();
-        std::ranges::sort(aged_, {}, [](const auto& entry) { return evictionKey(entry.first); });
+        scanned_candidates_ += aged_.size() - added_before;
     }
 
     const std::vector<CacheGroup>& groups_;
@@ -807,10 +839,9 @@ private:
     // The other buffer of a loaded epoch's radix sort (Sort).
     std::vector<Candidate> sort_scratch_;
     std::int32_t aged_floor_;
-    // The aged candidates of the distance being read, and the next distance
-    // to read (the leaf distance once every aged distance was read).
+    // Min-heap of loaded aged candidates, and the next distance to read
+    // (the leaf distance once every aged distance was read).
     std::vector<std::pair<Candidate, const ContentHash*>> aged_;
-    std::size_t next_aged_{0};
     std::int32_t next_aged_distance_;
     // Aged candidates that became leaves within the plan, at their own epoch.
     std::vector<Candidate> requeued_;

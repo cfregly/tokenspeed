@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -30,6 +31,7 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -60,17 +62,39 @@ private:
     using CacheEntryIterator = CacheEntryList::iterator;
     using ConstCacheEntryIterator = CacheEntryList::const_iterator;
 
-    // Index key: oldest access epoch first, with location as a stable tie-break.
+    // Index key: SLRU tier (0 = Probationary, 1 = Protected; always 0 when
+    // SLRU is disabled), oldest access epoch first, then location as a stable
+    // tie-break. Packed into 16 bytes by storing the 1-bit SLRU tier in bit 31
+    // of the non-negative slot_index.
     // The key's location is the entry's block location: every change of
-    // block_ref or last_access_epoch re-keys through reorderEntry, and
-    // NextEvictionEpoch reports the key's location as the candidate's.
+    // block_ref, last_access_epoch, or slru_tier re-keys through reorderEntry,
+    // and NextEvictionRank reports the key's location as the candidate's.
     struct EvictionOrder {
         std::uint64_t last_access_epoch{0};
         std::int32_t lcm_block_id{0};
-        std::int32_t slot_index{0};
+        std::uint32_t tier_and_slot{0};
 
-        auto operator<=>(const EvictionOrder&) const noexcept = default;
+        static constexpr EvictionOrder Make(std::uint8_t slru_tier, std::uint64_t epoch, std::int32_t lcm_block_id,
+                                            std::int32_t slot_index) noexcept {
+            return EvictionOrder{
+                .last_access_epoch = epoch,
+                .lcm_block_id = lcm_block_id,
+                .tier_and_slot =
+                    (static_cast<std::uint32_t>(slru_tier & 1U) << 31U) | static_cast<std::uint32_t>(slot_index),
+            };
+        }
+        constexpr std::uint8_t SlruTier() const noexcept { return static_cast<std::uint8_t>(tier_and_slot >> 31U); }
+        constexpr std::int32_t SlotIndex() const noexcept {
+            return static_cast<std::int32_t>(tier_and_slot & 0x7FFFFFFFU);
+        }
+
+        constexpr auto operator<=>(const EvictionOrder& rhs) const noexcept {
+            return std::tuple{SlruTier(), last_access_epoch, lcm_block_id, SlotIndex()} <=>
+                   std::tuple{rhs.SlruTier(), rhs.last_access_epoch, rhs.lcm_block_id, rhs.SlotIndex()};
+        }
+        constexpr bool operator==(const EvictionOrder&) const noexcept = default;
     };
+    static_assert(sizeof(EvictionOrder) == 16);
 
     using EvictionOrderMap = std::map<EvictionOrder, CacheEntryIterator>;
 
@@ -93,6 +117,7 @@ private:
         auto end() const { return entries_.end(); }
         auto rbegin() const { return entries_.rbegin(); }
         auto rend() const { return entries_.rend(); }
+        auto lower_bound(EvictionOrder key) const { return entries_.lower_bound(key); }
         auto upper_bound(EvictionOrder key) const { return entries_.upper_bound(key); }
         std::size_t size() const noexcept { return entries_.size(); }
 
@@ -205,6 +230,15 @@ private:
     };
 
 public:
+    // Primary eviction ordering coordinate: SLRU tier (0 = Probationary,
+    // 1 = Protected; always 0 when SLRU is disabled) before access epoch.
+    struct EvictionRank {
+        std::uint8_t slru_tier{0};
+        std::uint64_t epoch{0};
+
+        constexpr auto operator<=>(const EvictionRank&) const noexcept = default;
+    };
+
     // The part of an entry's metadata an eviction policy ranks it by. Epoch
     // traversals copy it for every entry they scan; the session owner would
     // cost each one another cache line and a reference count. A field the
@@ -214,7 +248,11 @@ public:
         std::int32_t logical_block_index{-1};
         CacheBoundaryKind boundary_kind{CacheBoundaryKind::kChunk};
         bool was_acquired{false};
+        // SLRU tier on a pool with SLRU enabled: 0 = Probationary,
+        // 1 = Protected. Occupies existing tail padding (zero extra bytes).
+        std::uint8_t slru_tier{0};
     };
+    static_assert(sizeof(EvictionMetadata) == 24);
 
     // Read-only admission snapshot from one index lookup; owns no block.
     struct CachedBlockMetadata {
@@ -453,6 +491,81 @@ public:
         return cache_index == nullptr ? std::span<const ParentEntries>{} : cache_index->parent_entries;
     }
 
+    // Enables 2-tier Probationary/Protected SLRU on `pool`'s tier with an
+    // explicit per-index Protected block cap. Must be configured before any
+    // entry is registered on `pool`.
+    void EnableSlru(const BlockPool& pool, std::int64_t protected_capacity) {
+        _assert(protected_capacity >= 0, "SLRU protected capacity must be non-negative");
+        CacheEntries& cache_index = cacheEntries(pool);
+        _assert(cache_index.entries.empty(), "configure SLRU before registering entries");
+        cache_index.slru_enabled = true;
+        cache_index.slru_protected_capacity = protected_capacity;
+        cache_index.slru_reserve_protected = {};
+    }
+
+    // Enables 2-tier SLRU on `pool`'s tier with a pool-wide budget callback
+    // shared across multiple cached groups. `reserve_protected(refresh_epoch)`
+    // demotes globally oldest Protected entries across groups as needed and
+    // returns true if one entry of this group may be promoted.
+    void EnableSlruWithPoolBudget(const BlockPool& pool, std::function<bool(std::uint64_t)> reserve_protected) {
+        _assert(static_cast<bool>(reserve_protected), "pool-wide SLRU requires a reservation callback");
+        CacheEntries& cache_index = cacheEntries(pool);
+        _assert(cache_index.entries.empty(), "configure SLRU before registering entries");
+        cache_index.slru_enabled = true;
+        cache_index.slru_protected_capacity = 0;
+        cache_index.slru_reserve_protected = std::move(reserve_protected);
+    }
+
+    bool SlruEnabled(const BlockPool& pool) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        return cache_index != nullptr && cache_index->slru_enabled;
+    }
+
+    std::int64_t SlruProtectedCount(const BlockPool& pool) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        return cache_index == nullptr ? 0 : cache_index->slru_protected_count;
+    }
+
+    // Oldest access epoch among non-suspended Protected entries on `pool`, or
+    // nullopt if none are available for demotion.
+    std::optional<std::uint64_t> PeekOldestProtectedEpoch(const BlockPool& pool) const {
+        const CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr || !cache_index->slru_enabled) {
+            return std::nullopt;
+        }
+        const auto it = cache_index->available_order.lower_bound(EvictionOrder::Make(/*slru_tier=*/1, 0, 0, 0));
+        if (it == cache_index->available_order.end()) {
+            return std::nullopt;
+        }
+        return it->first.last_access_epoch;
+    }
+
+    // Demotes the oldest non-suspended Protected entry on `pool` back to
+    // Probationary at `max(entry.epoch, refresh_epoch)`. False if none exist.
+    bool DemoteOldestProtected(const BlockPool& pool, std::uint64_t refresh_epoch) {
+        CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr || !cache_index->slru_enabled) {
+            return false;
+        }
+        return demoteOldestProtected(*cache_index, refresh_epoch);
+    }
+
+    // Backfills an unknown logical block index (< 0) once a caller knows the
+    // entry's exact prefix position (e.g., SharedL2Pool hits without checkpoints).
+    void SetLogicalBlockIndexIfMissing(const BlockPool& pool, const CacheKey& key, std::int32_t logical_block_index) {
+        if (logical_block_index < 0) {
+            return;
+        }
+        CacheEntries* cache_index = findCacheEntries(pool);
+        if (cache_index == nullptr) {
+            return;
+        }
+        const CacheEntryIterator entry_it = findEntry(*cache_index, key);
+        if (entry_it != cache_index->entries.end() && entry_it->logical_block_index < 0) {
+            entry_it->logical_block_index = logical_block_index;
+        }
+    }
+
     // Registers block_ref under key. If key already has a canonical block,
     // block_ref is replaced with a reference to that block.
     void Register(const BlockPool& pool, CacheBlockRef& block_ref, const CacheKey& key, std::uint64_t access_epoch,
@@ -470,7 +583,7 @@ public:
                 existing_it->boundary_kind = boundary_kind;
             }
             mergeSession(*existing_it, session);
-            touchEntry(cache_index, *existing_it, access_epoch);
+            touchEntry(cache_index, *existing_it, access_epoch, SlruTouch::kKeepTier);
             return;
         }
         // One key lookup finds the canonical entry or indexes a new one,
@@ -484,7 +597,7 @@ public:
                 entry_it->boundary_kind = boundary_kind;
             }
             mergeSession(*entry_it, session);
-            touchEntry(cache_index, *entry_it, access_epoch);
+            touchEntry(cache_index, *entry_it, access_epoch, SlruTouch::kKeepTier);
             block_ref = entry_it->block_ref;
             return;
         }
@@ -495,8 +608,10 @@ public:
         entry.last_access_epoch = session && session->demoted ? 0 : access_epoch;
         entry.logical_block_index = logical_block_index;
         entry.boundary_kind = boundary_kind;
+        entry.slru_tier = 0;
         entry.max_access_epoch = access_epoch;
         entry.session = std::move(session);
+        cache_index.slru_max_epoch = std::max(cache_index.slru_max_epoch, entry.last_access_epoch);
         cache_index.by_location.Set(entry_it->block_ref->Location(), entry_it);
         countInParent(cache_index, entry_it->block_ref->Location(), entry.last_access_epoch);
         entry.available_order.Insert(cache_index.available_order, evictionOrder(entry), entry_it);
@@ -749,10 +864,11 @@ public:
         return metadataOf(*entry_it);
     }
 
-    // The next potentially evictable epoch. Entries known to be pinned have
-    // already left available_order and rejoin it when their last owner leaves.
-    // Reading the order key does not inspect owners or advance the cursor.
-    std::optional<std::uint64_t> PeekEvictionEpoch(const BlockPool& pool, EvictionCursor& cursor) const {
+    // The next potentially evictable (slru_tier, epoch) rank. Entries known to
+    // be pinned have already left available_order and rejoin it when their
+    // last owner leaves. Reading the order key does not inspect owners or
+    // advance the cursor.
+    std::optional<EvictionRank> PeekEvictionRank(const BlockPool& pool, EvictionCursor& cursor) const {
         if (cursor.cache_index_ == nullptr) {
             cursor.cache_index_ = findCacheEntries(pool);
             if (cursor.cache_index_ == nullptr) {
@@ -763,33 +879,55 @@ public:
         if (cursor.next_ == cursor.cache_index_->available_order.end()) {
             return std::nullopt;
         }
-        return cursor.next_->first.last_access_epoch;
+        return EvictionRank{
+            .slru_tier = cursor.next_->first.SlruTier(),
+            .epoch = cursor.next_->first.last_access_epoch,
+        };
     }
 
-    // Resume after replaying a saved prefix of complete epochs. Seek by key:
-    // a pre-scan can extract pinned nodes, invalidating a saved next iterator.
-    void SeekAfterEvictionEpoch(const BlockPool& pool, EvictionCursor& cursor, std::uint64_t epoch) const {
+    std::optional<std::uint64_t> PeekEvictionEpoch(const BlockPool& pool, EvictionCursor& cursor) const {
+        const auto rank = PeekEvictionRank(pool, cursor);
+        return rank ? std::optional<std::uint64_t>{rank->epoch} : std::nullopt;
+    }
+
+    // Resume after replaying a saved prefix of complete (slru_tier, epoch)
+    // ranks. Seek by key: a pre-scan can extract pinned nodes, invalidating a
+    // saved next iterator.
+    void SeekAfterEvictionRank(const BlockPool& pool, EvictionCursor& cursor, EvictionRank rank) const {
         cursor.cache_index_ = findCacheEntries(pool);
         if (cursor.cache_index_ != nullptr) {
-            cursor.next_ = cursor.cache_index_->available_order.upper_bound(EvictionOrder{
-                epoch, std::numeric_limits<std::int32_t>::max(), std::numeric_limits<std::int32_t>::max()});
+            cursor.next_ = cursor.cache_index_->available_order.upper_bound(
+                EvictionOrder::Make(rank.slru_tier, rank.epoch, std::numeric_limits<std::int32_t>::max(),
+                                    std::numeric_limits<std::int32_t>::max()));
         }
     }
 
-    // Appends a complete unpinned epoch, skipping fully pinned epochs up to
-    // max_access_epoch. False means either exhaustion or a later epoch; Peek
-    // distinguishes them. A later epoch stays unread for the next call.
-    bool NextEvictionEpoch(const BlockPool& pool, EvictionCursor& cursor, std::uint64_t max_access_epoch,
-                           std::vector<EvictionCandidate>& out) const {
-        const auto next_epoch = PeekEvictionEpoch(pool, cursor);
-        if (!next_epoch || *next_epoch > max_access_epoch) {
+    void SeekAfterEvictionEpoch(const BlockPool& pool, EvictionCursor& cursor, std::uint64_t epoch) const {
+        SeekAfterEvictionRank(pool, cursor, EvictionRank{.slru_tier = 0, .epoch = epoch});
+    }
+
+    // Appends a complete unpinned (slru_tier, epoch) batch, skipping fully
+    // pinned batches up to max_rank. False means either exhaustion or a later
+    // rank; PeekEvictionRank distinguishes them. A later rank stays unread for
+    // the next call.
+    bool NextEvictionRank(const BlockPool& pool, EvictionCursor& cursor, EvictionRank max_rank,
+                          std::vector<EvictionCandidate>& out) const {
+        const auto next_rank = PeekEvictionRank(pool, cursor);
+        if (!next_rank || *next_rank > max_rank) {
             return false;
         }
         auto& available = cursor.cache_index_->available_order;
-        while (cursor.next_ != available.end() && cursor.next_->first.last_access_epoch <= max_access_epoch) {
-            const std::uint64_t epoch = cursor.next_->first.last_access_epoch;
+        while (cursor.next_ != available.end()) {
+            const EvictionRank rank{
+                .slru_tier = cursor.next_->first.SlruTier(),
+                .epoch = cursor.next_->first.last_access_epoch,
+            };
+            if (rank > max_rank) {
+                break;
+            }
             const std::size_t initial_size = out.size();
-            while (cursor.next_ != available.end() && cursor.next_->first.last_access_epoch == epoch) {
+            while (cursor.next_ != available.end() && cursor.next_->first.SlruTier() == rank.slru_tier &&
+                   cursor.next_->first.last_access_epoch == rank.epoch) {
                 const auto current = cursor.next_++;
                 CacheEntry& cache_entry = *current->second;
                 if (cache_entry.block_ref.unique()) {
@@ -797,7 +935,7 @@ public:
                     // so the block is read only for its owner count.
                     out.push_back(EvictionCandidate{
                         .location = {.lcm_block_id = current->first.lcm_block_id,
-                                     .slot_index = current->first.slot_index},
+                                     .slot_index = current->first.SlotIndex()},
                         .metadata = evictionMetadataOf(cache_entry),
                     });
                 } else {
@@ -813,6 +951,14 @@ public:
             }
         }
         return false;
+    }
+
+    // Appends a complete unpinned epoch (tier 0), skipping fully pinned epochs
+    // up to max_access_epoch. Callers traversing SLRU-enabled tiers should use
+    // NextEvictionRank instead.
+    bool NextEvictionEpoch(const BlockPool& pool, EvictionCursor& cursor, std::uint64_t max_access_epoch,
+                           std::vector<EvictionCandidate>& out) const {
+        return NextEvictionRank(pool, cursor, EvictionRank{.slru_tier = 0, .epoch = max_access_epoch}, out);
     }
 
     // Borrowed keys and snapshots neither pin blocks nor update recency.
@@ -902,7 +1048,7 @@ public:
                     out.push_back(DiskCommonEntry{
                         .key = &cache_entry.key,
                         .location = {.lcm_block_id = current->first.lcm_block_id,
-                                     .slot_index = current->first.slot_index},
+                                     .slot_index = current->first.SlotIndex()},
                         .last_access_epoch = epoch,
                     });
                 }
@@ -924,7 +1070,7 @@ public:
         for (const auto& [order, entry_it] : cache_index->disk_common_order) {
             const CacheEntry& entry = *entry_it;
             const BoundaryTree::Node* node = entry.boundary ? &entry.boundary.node() : nullptr;
-            visit(entry.key, CacheBlockLocation{.lcm_block_id = order.lcm_block_id, .slot_index = order.slot_index},
+            visit(entry.key, CacheBlockLocation{.lcm_block_id = order.lcm_block_id, .slot_index = order.SlotIndex()},
                   !entry.block_ref.unique(), node);
         }
     }
@@ -1114,10 +1260,10 @@ public:
         std::size_t changed = 0;
         for (auto it = cache_index->entries.begin(); it != cache_index->entries.end(); ++it) {
             if (!it->session || !sessions.contains(it->session.get()) || !it->block_ref.unique() ||
-                it->last_access_epoch == 0) {
+                (it->last_access_epoch == 0 && it->slru_tier == 0)) {
                 continue;
             }
-            touchEntry(*cache_index, *it, 0);
+            touchEntry(*cache_index, *it, 0, SlruTouch::kDemoteToProbationary);
             if (cache_index->boundary_tree) {
                 if (auto* sink = cache_index->boundary_tree->PrefixMutations()) {
                     sink->Emit(PrefixMutationEvent{
@@ -1424,16 +1570,16 @@ public:
             }
             recordCheckpointUse(*entry_it, CheckpointUseEvent::Cause::kAcquire);
             mergeSession(*entry_it, session);
-            touchEntry(*cache_index, *entry_it, access_epoch);
+            touchEntry(*cache_index, *entry_it, access_epoch, SlruTouch::kPromote);
             if (paired && entry_it->common_peer) {
                 CacheEntry& peer = *entry_it->common_peer;
                 mergeSession(peer, session);
-                touchEntry(*refresh, peer, std::max(peer.last_access_epoch, access_epoch));
+                touchEntry(*refresh, peer, std::max(peer.last_access_epoch, access_epoch), SlruTouch::kPromote);
             }
         }
         if (refresh && !paired) {
             TouchExisting(*refresh_pool, keys.subspan(static_cast<std::size_t>(begin_block)), match.blocks,
-                          access_epoch, session);
+                          access_epoch, session, /*promote_slru=*/true);
         }
         return match;
     }
@@ -1449,13 +1595,16 @@ public:
 
     // Present source blocks refresh matching entries without pinning or inserting them.
     // Reuse by another or untagged owner also clears exclusivity on this tier.
+    // `promote_slru` distinguishes genuine cache hits (which promote Probationary
+    // entries to Protected when SLRU is enabled) from publication refreshes.
     void TouchExisting(const BlockPool& pool, std::span<const CacheKey> keys, std::span<const CacheBlockRef> blocks,
-                       std::uint64_t access_epoch, const SessionCacheOwner& session) {
+                       std::uint64_t access_epoch, const SessionCacheOwner& session, bool promote_slru) {
         _assert(blocks.size() <= keys.size(), "source block span exceeds key span");
         CacheEntries* entries = findCacheEntries(pool);
         if (entries == nullptr) {
             return;
         }
+        const SlruTouch slru_action = promote_slru ? SlruTouch::kPromote : SlruTouch::kKeepTier;
         for (std::size_t i = 0; i < blocks.size(); ++i) {
             if (!blocks[i]) {
                 continue;
@@ -1463,7 +1612,7 @@ public:
             auto entry = findEntry(*entries, keys[i]);
             if (entry != entries->entries.end()) {
                 mergeSession(*entry, session);
-                touchEntry(*entries, *entry, std::max(entry->last_access_epoch, access_epoch));
+                touchEntry(*entries, *entry, std::max(entry->last_access_epoch, access_epoch), slru_action);
             }
         }
     }
@@ -1513,6 +1662,9 @@ private:
         bool demoted{false};
         // The registration borrows the block and boundary this entry already owns.
         bool ranked_device_member{false};
+        // SLRU segment on tiers with SLRU enabled: 0 = Probationary,
+        // 1 = Protected. Fits inside existing alignment padding before max_access_epoch.
+        std::uint8_t slru_tier{0};
         // See CachedBlockMetadata::max_access_epoch.
         std::uint64_t max_access_epoch{0};
         SuspendableOrderRegistration available_order;
@@ -1600,7 +1752,15 @@ private:
         std::uint64_t qualifying_undemotions{0};
         // TrackParentEntries: by LCM block id; empty when not tracked.
         std::vector<ParentEntries> parent_entries;
+        // 2-tier Probationary/Protected SLRU state (enabled on Host L2 only).
+        bool slru_enabled{false};
+        std::int64_t slru_protected_capacity{0};
+        std::int64_t slru_protected_count{0};
+        std::uint64_t slru_max_epoch{0};
+        std::function<bool(std::uint64_t)> slru_reserve_protected;
     };
+
+    enum class SlruTouch : std::uint8_t { kKeepTier, kPromote, kDemoteToProbationary };
 
     void linkCommonEntry(CacheEntries& cache_index, CacheEntryIterator entry) {
         if (cache_index.common_peer.entries == nullptr) {
@@ -1615,7 +1775,7 @@ private:
         other->common_peer = &*entry;
         CacheEntries& source = cache_index.common_source ? cache_index : peer;
         const auto source_entry = cache_index.common_source ? entry : other;
-        source_entry->common_order.Insert(source.common_order, evictionOrder(*source_entry), source_entry);
+        source_entry->common_order.Insert(source.common_order, epochOrder(*source_entry), source_entry);
         // The source side counts the pair in the node.
         source_entry->boundary.SetPaired(true);
     }
@@ -1656,7 +1816,7 @@ private:
         other->disk_peer = &*entry;
         CacheEntries& host = cache_index.disk_source ? cache_index : peer;
         const auto host_entry = cache_index.disk_source ? entry : other;
-        host_entry->disk_common_order.Insert(host.disk_common_order, evictionOrder(*host_entry), host_entry);
+        host_entry->disk_common_order.Insert(host.disk_common_order, epochOrder(*host_entry), host_entry);
         host_entry->boundary.SetDiskPaired(true);
         incDiskCommonParent(host, host_entry->block_ref->Location().lcm_block_id);
     }
@@ -1695,23 +1855,108 @@ private:
             .logical_block_index = cache_entry.logical_block_index,
             .boundary_kind = cache_entry.boundary_kind,
             .was_acquired = cache_entry.was_acquired,
+            .slru_tier = cache_entry.slru_tier,
         };
     }
     static EvictionOrder evictionOrder(const CacheEntry& cache_entry) {
         const CacheBlockLocation location = cache_entry.block_ref->Location();
-        return EvictionOrder{
-            .last_access_epoch = cache_entry.last_access_epoch,
-            .lcm_block_id = location.lcm_block_id,
-            .slot_index = location.slot_index,
-        };
+        _assert(location.slot_index >= 0, "cache block slot index must be non-negative");
+        return EvictionOrder::Make(cache_entry.slru_tier, cache_entry.last_access_epoch, location.lcm_block_id,
+                                   location.slot_index);
     }
-    // The only writer of last_access_epoch: an entry's location changes only
-    // in Relocate, re-keyed the same way. Suspended nodes change their key
-    // in place; registered nodes use the map's hint or O(log N) insertion.
+    static EvictionOrder epochOrder(const CacheEntry& cache_entry) {
+        const CacheBlockLocation location = cache_entry.block_ref->Location();
+        _assert(location.slot_index >= 0, "cache block slot index must be non-negative");
+        return EvictionOrder::Make(/*slru_tier=*/0, cache_entry.last_access_epoch, location.lcm_block_id,
+                                   location.slot_index);
+    }
+    CacheEntryIterator deepestProtectedDescendant(CacheEntries& cache_index, CacheEntryIterator victim) {
+        if (cache_index.boundary_tree == nullptr || !cache_index.boundary_entry_kind.closed || !victim->boundary) {
+            return victim;
+        }
+        const BoundaryTree::Node* cur = &victim->boundary.node();
+        while (cur->children_on_host > 0) {
+            CacheEntryIterator best_child = cache_index.entries.end();
+            const BoundaryTree::Node* best_node = nullptr;
+            for (const BoundaryTree::Node* child = cur->first_child; child != nullptr; child = child->next_sibling) {
+                if (!child->OnHost()) {
+                    continue;
+                }
+                const CacheEntryIterator it = findEntry(
+                    cache_index, CacheKey{.group_id = group_id_, .content_hash = child->hash, .page_offset = 0});
+                if (it == cache_index.entries.end() || it->slru_tier == 0 || it->available_order.Suspended()) {
+                    continue;
+                }
+                if (best_child == cache_index.entries.end() || it->last_access_epoch < best_child->last_access_epoch) {
+                    best_child = it;
+                    best_node = child;
+                }
+            }
+            if (best_node == nullptr) {
+                break;
+            }
+            victim = best_child;
+            cur = best_node;
+        }
+        // On a multi-block page, demote the deepest Protected block first.
+        for (std::int32_t offset = victim->key.page_offset + 1;; ++offset) {
+            const CacheEntryIterator next = findEntry(
+                cache_index, CacheKey{.group_id = group_id_, .content_hash = cur->hash, .page_offset = offset});
+            if (next == cache_index.entries.end()) {
+                break;
+            }
+            if (next->slru_tier != 0 && !next->available_order.Suspended() &&
+                next->last_access_epoch <= victim->last_access_epoch) {
+                victim = next;
+            }
+        }
+        return victim;
+    }
+    bool demoteOldestProtected(CacheEntries& cache_index, std::uint64_t refresh_epoch) {
+        const auto first = cache_index.available_order.lower_bound(EvictionOrder::Make(/*slru_tier=*/1, 0, 0, 0));
+        if (first == cache_index.available_order.end()) {
+            return false;
+        }
+        const std::uint64_t oldest_epoch = first->first.last_access_epoch;
+        const auto ub = cache_index.available_order.upper_bound(
+            EvictionOrder::Make(/*slru_tier=*/1, oldest_epoch, std::numeric_limits<std::int32_t>::max(),
+                                std::numeric_limits<std::int32_t>::max()));
+        // Prefer the deeper block among the oldest Protected epoch's endpoints,
+        // then descend to a Protected Host leaf so finished prefix chains peel
+        // leaf-to-root without stranding roots under Protected children.
+        CacheEntryIterator victim = first->second;
+        if (ub != cache_index.available_order.begin()) {
+            const auto last = std::prev(ub);
+            if (last != first && last->second->logical_block_index > victim->logical_block_index) {
+                victim = last->second;
+            }
+        }
+        victim = deepestProtectedDescendant(cache_index, victim);
+        FatalCheck(victim->slru_tier == 1, "SLRU demotion victim must be Protected");
+        FatalCheck(cache_index.slru_protected_count > 0, "SLRU protected count underflowed");
+        const std::uint64_t previous_epoch = victim->last_access_epoch;
+        const std::uint64_t demoted_epoch = std::max(previous_epoch, refresh_epoch);
+        victim->slru_tier = 0;
+        --cache_index.slru_protected_count;
+        victim->last_access_epoch = demoted_epoch;
+        victim->max_access_epoch = std::max(victim->max_access_epoch, demoted_epoch);
+        cache_index.slru_max_epoch = std::max(cache_index.slru_max_epoch, demoted_epoch);
+        reorderEntry(*victim);
+        if (previous_epoch != demoted_epoch) {
+            const CacheBlockLocation location = victim->block_ref->Location();
+            countInParent(cache_index, location, demoted_epoch);
+            uncountInParent(cache_index, location, previous_epoch);
+        }
+        return true;
+    }
+    // The only writer of last_access_epoch (and SLRU tier transitions): an
+    // entry's location changes only in Relocate, re-keyed the same way.
+    // Suspended nodes change their key in place; registered nodes use the map's
+    // hint or O(log N) insertion.
     // This preserves admission's ordered traversal and early exit. Continued requests can republish
     // under an older epoch, so moving entries to the back of an LRU list
     // would not preserve this order.
-    void touchEntry(CacheEntries& cache_index, CacheEntry& entry, std::uint64_t access_epoch) {
+    void touchEntry(CacheEntries& cache_index, CacheEntry& entry, std::uint64_t access_epoch, SlruTouch slru_touch) {
         entry.max_access_epoch = std::max(entry.max_access_epoch, access_epoch);
         // A touch ends a demotion; markDemoted marks the entry after its own.
         if (entry.demoted) {
@@ -1733,34 +1978,72 @@ private:
                 }
             }
         }
-        if (entry.session && entry.session->demoted) access_epoch = 0;
+        const bool session_demoted = entry.session && entry.session->demoted;
+        if (session_demoted) {
+            access_epoch = 0;
+        }
+        cache_index.slru_max_epoch = std::max(cache_index.slru_max_epoch, access_epoch);
+        const std::uint8_t previous_tier = entry.slru_tier;
+        std::uint8_t new_tier = previous_tier;
+        if (slru_touch == SlruTouch::kDemoteToProbationary || session_demoted) {
+            if (previous_tier != 0) {
+                FatalCheck(cache_index.slru_protected_count > 0, "SLRU protected count underflowed");
+                --cache_index.slru_protected_count;
+                new_tier = 0;
+            }
+        } else if (slru_touch == SlruTouch::kPromote && cache_index.slru_enabled && previous_tier == 0) {
+            const std::uint64_t refresh_epoch =
+                std::max({cache_index.slru_max_epoch, access_epoch, entry.last_access_epoch});
+            bool reserved = false;
+            if (cache_index.slru_reserve_protected) {
+                reserved = cache_index.slru_reserve_protected(refresh_epoch);
+            } else if (cache_index.slru_protected_capacity > 0) {
+                reserved = true;
+                while (cache_index.slru_protected_count >= cache_index.slru_protected_capacity) {
+                    if (!demoteOldestProtected(cache_index, refresh_epoch)) {
+                        reserved = false;
+                        break;
+                    }
+                }
+            }
+            if (reserved) {
+                new_tier = 1;
+                ++cache_index.slru_protected_count;
+            }
+        }
         const std::uint64_t previous_epoch = entry.last_access_epoch;
-        if (previous_epoch == access_epoch) {
+        if (previous_epoch == access_epoch && previous_tier == new_tier) {
             return;
         }
         entry.last_access_epoch = access_epoch;
+        entry.slru_tier = new_tier;
         reorderEntry(entry);
-        // Counted at the new epoch before leaving the old one, so a touch to
-        // a newer epoch never rescans the parent.
-        const CacheBlockLocation location = entry.block_ref->Location();
-        countInParent(cache_index, location, access_epoch);
-        uncountInParent(cache_index, location, previous_epoch);
+        if (previous_epoch != access_epoch) {
+            // Counted at the new epoch before leaving the old one, so a touch
+            // to a newer epoch never rescans the parent.
+            const CacheBlockLocation location = entry.block_ref->Location();
+            countInParent(cache_index, location, access_epoch);
+            uncountInParent(cache_index, location, previous_epoch);
+        }
     }
     // Re-keys the entry's order nodes to its current key: in available_order or, while pinned, in the
-    // node kept aside, and in common_order when this tier keeps it.
+    // node kept aside, and in common_order / disk_common_order when this tier keeps them.
     void reorderEntry(CacheEntry& entry) {
         const EvictionOrder key = evictionOrder(entry);
         entry.available_order.Rekey(key);
         if (entry.ranked_device_member) {
-            entry.boundary.node().OnDeviceMemberChange(key.last_access_epoch, {key.lcm_block_id, key.slot_index});
+            entry.boundary.node().OnDeviceMemberChange(key.last_access_epoch, {key.lcm_block_id, key.SlotIndex()});
         }
-        if (entry.common_order.Registered()) entry.common_order.Rekey(key);
-        if (entry.disk_common_order.Registered()) entry.disk_common_order.Rekey(key);
+        if (entry.common_order.Registered() || entry.disk_common_order.Registered()) {
+            const EvictionOrder epoch_key = epochOrder(entry);
+            if (entry.common_order.Registered()) entry.common_order.Rekey(epoch_key);
+            if (entry.disk_common_order.Registered()) entry.disk_common_order.Rekey(epoch_key);
+        }
     }
     // Demote's and MarkDemoted's common step.
     void markDemoted(CacheEntries& cache_index, CacheEntryIterator entry_it, std::uint64_t epoch) {
         entry_it->was_acquired = false;
-        touchEntry(cache_index, *entry_it, epoch);
+        touchEntry(cache_index, *entry_it, epoch, SlruTouch::kDemoteToProbationary);
         entry_it->demoted = true;
         if (cache_index.boundary_tree) {
             if (auto* sink = cache_index.boundary_tree->PrefixMutations()) {
@@ -1895,6 +2178,11 @@ private:
             decDiskCommonParent(host, host_entry.block_ref->Location().lcm_block_id);
             peer->disk_peer = nullptr;
             entry_it->disk_peer = nullptr;
+        }
+        if (entry_it->slru_tier != 0) {
+            FatalCheck(cache_index.slru_protected_count > 0, "SLRU protected count underflowed");
+            --cache_index.slru_protected_count;
+            entry_it->slru_tier = 0;
         }
         entry_it->unique_observer.Reset();
         entry_it->pin_binding.Reset();

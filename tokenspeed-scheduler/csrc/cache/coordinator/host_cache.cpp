@@ -402,6 +402,16 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     } else {
         metadata.eviction.last_access_epoch = history_.IssueAccessEpoch();
     }
+    BoundaryTree::Node* node = nullptr;
+    if (metadata.eviction.logical_block_index < 0 && !store_.GroupIsState(key.group_id)) {
+        node = store_.Boundaries().Find(key.content_hash);
+        if (node != nullptr && node->boundary_tokens > 0) {
+            const std::int32_t span = node->tail_tokens > 0 ? node->tail_tokens : store_.PrefixGranularity();
+            const std::int32_t page_start_tokens = node->boundary_tokens - span;
+            const std::int32_t block_granularity = store_.Geometry()[key.group_id].BlockGranularity();
+            metadata.eviction.logical_block_index = page_start_tokens / block_granularity + key.page_offset;
+        }
+    }
     // The entry holds the node of its hash: a store's the node its Device
     // publication linked, while either tier holds the hash; an L3 GET's, or a
     // store's whose Device entry left before the ACK, one it starts without a
@@ -416,9 +426,10 @@ void HostCache::CacheHostBlock(CacheBlockRef& block_ref, const CacheKey& key,
     if (metadata.demoted) {
         index.MarkDemoted(*store_.HostPool(), key, CacheStore::kDemotedAccessEpoch);
     }
-    BoundaryTree::Node* node = nullptr;
     if (store_.GroupIsState(key.group_id)) {
-        node = store_.Boundaries().Find(key.content_hash);
+        if (node == nullptr) {
+            node = store_.Boundaries().Find(key.content_hash);
+        }
         _assert(node != nullptr, "an indexed checkpoint has a tree node");
         node->latest_state_access_epoch =
             std::max({node->latest_state_access_epoch, metadata.eviction.last_access_epoch, metadata.max_access_epoch});
@@ -475,7 +486,7 @@ void HostCache::TouchHostKeys(std::span<const CacheKey> keys) {
             continue;
         }
         index.TouchExisting(*store_.HostPool(), std::span{&key, 1}, std::span{&block, 1}, access_epoch,
-                            /*session=*/nullptr);
+                            /*session=*/nullptr, /*promote_slru=*/true);
         // A hit keeps its tail young under the per-prior cap.
         store_.Boundaries().TouchTail(key.content_hash);
     }

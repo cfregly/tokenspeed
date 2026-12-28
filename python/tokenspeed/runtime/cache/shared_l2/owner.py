@@ -47,8 +47,9 @@ def make_shared_l2_pool(
     headroom_lcm_blocks: int,
     checkpoint_retention_requests: int,
     checkpoint_retention_leaf_distance: int,
+    eviction_policy: str,
 ):
-    """The pool's cache index, laid out as a client's Host tier is.
+    """Build the pool's cache index, laid out like a client's Host tier.
 
     Args:
         geometry: The first client's cache geometry.
@@ -59,6 +60,10 @@ def make_shared_l2_pool(
             every entry by its own use.
         checkpoint_retention_leaf_distance: The scheduler's setting of that
             name.
+        eviction_policy: Host L2 eviction policy (``"lru"`` or ``"slru"``).
+
+    Returns:
+        The constructed ``ts.SharedL2Pool`` index instance.
     """
     import tokenspeed_engine.scheduler as ts
 
@@ -85,4 +90,6 @@ def make_shared_l2_pool(
     scheduler_config.checkpoint_retention_leaf_distance = (
         checkpoint_retention_leaf_distance
     )
+    if eviction_policy != "lru":
+        scheduler_config.prefix_cache_evict_policy = eviction_policy
     return ts.SharedL2Pool(scheduler_config, num_lcm_blocks, headroom_lcm_blocks)

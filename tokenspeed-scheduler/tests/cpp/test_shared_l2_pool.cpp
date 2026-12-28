@@ -109,13 +109,13 @@ std::vector<CacheGroupSpec> TwoStateSpecs() {
 struct HybridPool : SharedL2Pool {
     explicit HybridPool(std::int32_t num_lcm_blocks, std::int32_t headroom_lcm_blocks = 0)
         : SharedL2Pool(HybridSpecs(), kPage, {2, 1}, num_lcm_blocks, headroom_lcm_blocks, kRetention,
-                       /*checkpoint_retention_leaf_distance=*/0) {}
+                       /*checkpoint_retention_leaf_distance=*/0, PrefixCacheEvictionConfig::Lru()) {}
 };
 
 struct TwoStatePool : SharedL2Pool {
     TwoStatePool(std::int32_t num_lcm_blocks, std::int32_t headroom_lcm_blocks, std::int64_t retention = kRetention)
         : SharedL2Pool(TwoStateSpecs(), kPage, {1, 1}, num_lcm_blocks, headroom_lcm_blocks, retention,
-                       /*checkpoint_retention_leaf_distance=*/0) {}
+                       /*checkpoint_retention_leaf_distance=*/0, PrefixCacheEvictionConfig::Lru()) {}
 };
 
 std::vector<CacheKey> StateKeys(const Prompt& prompt) {
@@ -465,7 +465,7 @@ TEST(SharedL2Pool, AClearWaitsForHeldPagesThenEmptiesThePool) {
 TEST(SharedL2Pool, ATouchedEntryOutlivesAnOlderUntouchedOne) {
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage}};
-    SharedL2Pool pool(specs, kPage, {1}, 2, /*headroom_lcm_blocks=*/0, kRetention, 0);
+    SharedL2Pool pool(specs, kPage, {1}, 2, /*headroom_lcm_blocks=*/0, kRetention, 0, PrefixCacheEvictionConfig::Lru());
     const Prompt older{Sequence(4)}, newer{Sequence(4, 100)}, incoming{Sequence(4, 200)};
     Write(pool, 1, older.Keys({}), std::nullopt);
     Write(pool, 1, newer.Keys({}), std::nullopt);
@@ -505,7 +505,8 @@ TEST(SharedL2Pool, AReservationKeepsTheKeysItAnswersHeld) {
     // Held keys are refreshed also when the reservation asks for no page.
     const std::vector<CacheGroupSpec> specs{
         CacheGroupSpec{.attn_kind = AttnKind::kFull, .cache_blocks_per_lcm_block = 1, .block_granularity = kPage}};
-    SharedL2Pool small(specs, kPage, {1}, 2, /*headroom_lcm_blocks=*/0, kRetention, 0);
+    SharedL2Pool small(specs, kPage, {1}, 2, /*headroom_lcm_blocks=*/0, kRetention, 0,
+                       PrefixCacheEvictionConfig::Lru());
     const Prompt older{Sequence(4)}, newer{Sequence(4, 100)}, incoming{Sequence(4, 200)};
     Write(small, 1, older.Keys({}), std::nullopt);
     Write(small, 1, newer.Keys({}), std::nullopt);
@@ -559,8 +560,10 @@ TEST(SharedL2Pool, ABucketIsCarriedPerKeyAndCheckedAgainstItsGroup) {
 
     std::vector<CacheGroupSpec> sharded = HybridSpecs();
     sharded.front().shard_count = 2;
-    EXPECT_THROW(SharedL2Pool(sharded, kPage, {2, 1}, 8, 0, kRetention, 0), std::invalid_argument);
-    EXPECT_THROW(SharedL2Pool(HybridSpecs(), kPage, {2}, 8, 0, kRetention, 0), std::invalid_argument);
+    EXPECT_THROW(SharedL2Pool(sharded, kPage, {2, 1}, 8, 0, kRetention, 0, PrefixCacheEvictionConfig::Lru()),
+                 std::invalid_argument);
+    EXPECT_THROW(SharedL2Pool(HybridSpecs(), kPage, {2}, 8, 0, kRetention, 0, PrefixCacheEvictionConfig::Lru()),
+                 std::invalid_argument);
 }
 
 TEST(SharedL2Pool, MisusedCallsAreRefusedBeforeAnythingChanges) {
@@ -587,7 +590,9 @@ TEST(SharedL2Pool, MisusedCallsAreRefusedBeforeAnythingChanges) {
     EXPECT_THROW(HybridPool(8, /*headroom_lcm_blocks=*/8), std::invalid_argument);
     // A group's pages are int32 block ids: a pool one page past that range is
     // refused, so the headroom's blocks, fewer than the pool's, fit as well.
-    EXPECT_THROW(SharedL2Pool(HybridSpecs(), kPage, {1 << 16, 1}, 1 << 15, 0, kRetention, 0), std::runtime_error);
+    EXPECT_THROW(
+        SharedL2Pool(HybridSpecs(), kPage, {1 << 16, 1}, 1 << 15, 0, kRetention, 0, PrefixCacheEvictionConfig::Lru()),
+        std::runtime_error);
 
     // A lookup whose tokens do not reach its bound, or whose bound is negative.
     PromptPrefix lookup = prompt.Prefix();
@@ -739,7 +744,7 @@ TEST(SharedL2Pool, EvictsAsARanksOwnHostTierGivenTheSameSequence) {
                 SCOPED_TRACE(testing::Message()
                              << "retention " << retention << ", leaf distance " << leaf_distance << ", seed " << seed);
                 SharedL2Pool pool(TwoStateSpecs(), kPage, {1, 1}, kBlocks, /*headroom_lcm_blocks=*/0, retention,
-                                  leaf_distance);
+                                  leaf_distance, PrefixCacheEvictionConfig::Lru());
                 LocalHostTier local(kBlocks, retention, leaf_distance);
                 // The local tier's blocks held as the pool's reservations hold theirs.
                 std::vector<CacheBlockRef> local_reserved;

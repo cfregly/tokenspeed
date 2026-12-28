@@ -120,6 +120,7 @@ public:
         return use_pinned_entry_bound_ && boundary_tree_.RanksDeviceSegments();
     }
     bool UsesGds() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kGds; }
+    bool UsesSlru() const { return eviction_config_.policy == PrefixCacheEvictionConfig::Policy::kSlru; }
     PrefixMutationSink* PrefixMutations() const noexcept { return checkpoints_.PrefixMutations(); }
 
     std::vector<CacheGroup>& Groups() { return groups_; }
@@ -396,29 +397,23 @@ private:
     friend class CacheCoordinator;
     friend class CacheEvictor;
     // Coordinator-only entry so store, evictor, and disk stay configured together.
-    void ConfigureEviction(PrefixCacheEvictionConfig config) {
-        _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
-        config.Validate();
-        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
-            throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
-        if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
-            throw std::invalid_argument(
-                "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
-        if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
-            (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
-            throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
-        _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
-                "GDS requires at least one State cache group");
-        eviction_config_ = std::move(config);
-        checkpoints_.SetGdsEnabled(UsesGds());
-        boundary_tree_.SetGdsEnabled(UsesGds());
-    }
+    void ConfigureEviction(PrefixCacheEvictionConfig config);
+
+    struct SlruPoolBudget {
+        std::vector<std::size_t> cached_groups;
+        std::vector<std::int64_t> group_weights;
+        std::int64_t max_protected_weight{0};
+    };
+    void configureHostSlru();
+    bool reserveHostSlruProtected(std::size_t group_index, std::uint64_t refresh_epoch);
+
     std::unordered_set<CacheKey, CacheKeyHash> pending_host_keys_;
     std::uint64_t pending_host_key_settlements_{0};
     std::unordered_map<CacheKey, std::size_t, CacheKeyHash> reserved_host_keys_;
     bool write_back_evictions_;
     const bool use_pinned_entry_bound_;
     PrefixCacheEvictionConfig eviction_config_{PrefixCacheEvictionConfig::Lru()};
+    SlruPoolBudget slru_pool_budget_;
     BlockPool& pool_;
     BlockPool* const host_pool_;
     BlockPool* const disk_pool_;

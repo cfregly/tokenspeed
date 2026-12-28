@@ -25,6 +25,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -518,6 +520,123 @@ std::vector<CacheKey> CacheStore::ExpandPrefixKeys(std::span<const std::string> 
         keys.insert(keys.end(), std::make_move_iterator(group_keys.begin()), std::make_move_iterator(group_keys.end()));
     }
     return keys;
+}
+
+namespace {
+
+std::int64_t SlruProtectedShare(std::int64_t total) noexcept {
+    constexpr std::int64_t kNum = PrefixCacheEvictionConfig::kSlruProtectedNumerator;
+    constexpr std::int64_t kDen = PrefixCacheEvictionConfig::kSlruProtectedDenominator;
+    return (total / kDen) * kNum + ((total % kDen) * kNum) / kDen;
+}
+
+}  // namespace
+
+void CacheStore::ConfigureEviction(PrefixCacheEvictionConfig config) {
+    _assert(checkpoints_.Size() == 0, "configure eviction before publishing checkpoints");
+    config.Validate();
+    if (config.policy == PrefixCacheEvictionConfig::Policy::kGds && pool_.HasL1MappedHostGroups())
+        throw std::invalid_argument("GDS eviction is not supported with L1 mapped host pools");
+    if (config.evict_host_tail_checkpoints_first && pool_.HasL1MappedHostGroups())
+        throw std::invalid_argument(
+            "--kvstore-evict-tail-checkpoints-first is not supported with L1 mapped host pools");
+    if (config.policy == PrefixCacheEvictionConfig::Policy::kGds &&
+        (disk_pool_ ? config.disk_block_costs.size() != groups_.size() : !config.disk_block_costs.empty()))
+        throw std::invalid_argument("GDS with Disk requires one explicit read cost per cache group");
+    if (config.policy == PrefixCacheEvictionConfig::Policy::kSlru && host_pool_ == nullptr)
+        throw std::invalid_argument("SLRU eviction requires a Host L2 pool");
+    _assert(config.policy != PrefixCacheEvictionConfig::Policy::kGds || NumStateGroups() > 0,
+            "GDS requires at least one State cache group");
+    eviction_config_ = std::move(config);
+    checkpoints_.SetGdsEnabled(UsesGds());
+    boundary_tree_.SetGdsEnabled(UsesGds());
+    if (UsesSlru()) {
+        configureHostSlru();
+    }
+}
+
+void CacheStore::configureHostSlru() {
+    _assert(host_pool_ != nullptr, "Host SLRU requires a Host pool");
+    slru_pool_budget_ = {};
+    for (std::size_t i = 0; i < groups_.size(); ++i) {
+        if (!groups_[i].Spec().replayable) {
+            slru_pool_budget_.cached_groups.push_back(i);
+        }
+    }
+    if (slru_pool_budget_.cached_groups.empty()) {
+        return;
+    }
+    const std::int64_t num_parents = host_pool_->NumLcmBlocks();
+    if (slru_pool_budget_.cached_groups.size() == 1) {
+        const std::size_t g = slru_pool_budget_.cached_groups[0];
+        const std::int64_t total_blocks = num_parents * std::int64_t{host_pool_->Packing(groups_[g].Id())};
+        groups_[g].Index().EnableSlru(*host_pool_, SlruProtectedShare(total_blocks));
+        return;
+    }
+    // Pool-wide 75% Protected cap across multiple cached groups sharing one
+    // Host BlockPool: normalize each block to its exact LCM-parent fraction.
+    const std::int64_t max_lcm = num_parents > 0 ? std::numeric_limits<std::int64_t>::max() / num_parents
+                                                 : std::numeric_limits<std::int64_t>::max();
+    std::int64_t common_packing = 1;
+    bool exact_lcm = true;
+    for (const std::size_t g : slru_pool_budget_.cached_groups) {
+        const std::int64_t packing = host_pool_->Packing(groups_[g].Id());
+        const std::int64_t reduced = packing / std::gcd(common_packing, packing);
+        if (common_packing > max_lcm / reduced) {
+            exact_lcm = false;
+            break;
+        }
+        common_packing *= reduced;
+    }
+    slru_pool_budget_.group_weights.assign(groups_.size(), 0);
+    if (exact_lcm) {
+        for (const std::size_t g : slru_pool_budget_.cached_groups) {
+            slru_pool_budget_.group_weights[g] = common_packing / host_pool_->Packing(groups_[g].Id());
+        }
+        slru_pool_budget_.max_protected_weight = SlruProtectedShare(num_parents * common_packing);
+    } else {
+        constexpr std::int64_t kFallbackScale = std::int64_t{1} << 20;
+        const std::int64_t scale = std::min(kFallbackScale, max_lcm);
+        for (const std::size_t g : slru_pool_budget_.cached_groups) {
+            slru_pool_budget_.group_weights[g] =
+                std::max<std::int64_t>(1, scale / host_pool_->Packing(groups_[g].Id()));
+        }
+        slru_pool_budget_.max_protected_weight = SlruProtectedShare(num_parents * scale);
+    }
+    for (const std::size_t g : slru_pool_budget_.cached_groups) {
+        groups_[g].Index().EnableSlruWithPoolBudget(
+            *host_pool_, [this, g](std::uint64_t refresh_epoch) { return reserveHostSlruProtected(g, refresh_epoch); });
+    }
+}
+
+bool CacheStore::reserveHostSlruProtected(std::size_t group_index, std::uint64_t refresh_epoch) {
+    const std::int64_t needed = slru_pool_budget_.group_weights[group_index];
+    if (needed <= 0 || needed > slru_pool_budget_.max_protected_weight) {
+        return false;
+    }
+    std::int64_t current = 0;
+    for (const std::size_t g : slru_pool_budget_.cached_groups) {
+        current += groups_[g].Index().SlruProtectedCount(*host_pool_) * slru_pool_budget_.group_weights[g];
+    }
+    while (current + needed > slru_pool_budget_.max_protected_weight) {
+        std::optional<std::size_t> victim_group;
+        std::uint64_t oldest_epoch = 0;
+        for (const std::size_t g : slru_pool_budget_.cached_groups) {
+            if (const auto epoch = groups_[g].Index().PeekOldestProtectedEpoch(*host_pool_)) {
+                if (!victim_group || *epoch < oldest_epoch) {
+                    victim_group = g;
+                    oldest_epoch = *epoch;
+                }
+            }
+        }
+        if (!victim_group) {
+            return false;
+        }
+        FatalCheck(groups_[*victim_group].Index().DemoteOldestProtected(*host_pool_, refresh_epoch),
+                   "peeked SLRU Protected entry disappeared before demotion");
+        current -= slru_pool_budget_.group_weights[*victim_group];
+    }
+    return true;
 }
 
 void CacheStore::SetMutationSink(CacheMutationSink sink) {

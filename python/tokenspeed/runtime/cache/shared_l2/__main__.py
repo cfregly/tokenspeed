@@ -51,6 +51,12 @@ def main() -> None:
         help="as the server's option: State checkpoints within this many later "
         "requests of the newest on their branch rank as the newest does",
     )
+    owner.add_argument(
+        "--prefix-cache-evict-policy",
+        choices=("lru", "slru"),
+        default="lru",
+        help="Host L2 eviction policy for the shared pool (lru or slru)",
+    )
     provider = services.add_parser("provider", help="host one node's pool memory")
     provider.add_argument(
         "--owner-address", required=True, help="the owner's ZMQ address"
@@ -78,6 +84,7 @@ def main() -> None:
                 checkpoint_retention_leaf_distance=(
                     args.checkpoint_retention_leaf_distance
                 ),
+                eviction_policy=args.prefix_cache_evict_policy,
             )
 
         # Rust owns shutdown. Do not chain CPython's KeyboardInterrupt handler.

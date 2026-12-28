@@ -1796,7 +1796,7 @@ TEST(PrefixCacheSessionTest, TouchExistingMergesOwnershipBeforeRefreshingDemoted
                 ASSERT_EQ(index.DemoteSession(host, owner), 1u);
             }
             const std::vector<CacheBlockRef> sources{device.AcquireBlock(kGroupId)};
-            index.TouchExisting(host, keys, sources, 20, visitor);
+            index.TouchExisting(host, keys, sources, 20, visitor, /*promote_slru=*/false);
             const auto entry = index.Inspect(host, keys[0]);
             ASSERT_TRUE(entry);
             EXPECT_FALSE(entry->pinned);
@@ -1822,7 +1822,7 @@ TEST(PrefixCacheSessionTest, TouchExistingKeepsNewerEpochsAndDoesNotInsertPinOrT
         index.Register(host, block, keys[i], 30, 0, CacheBoundaryKind::kChunk, nullptr, owner);
     }
     const std::vector<CacheBlockRef> sources{device.AcquireBlock(kGroupId), {}, device.AcquireBlock(kGroupId)};
-    index.TouchExisting(host, keys, sources, 20, /*session=*/nullptr);
+    index.TouchExisting(host, keys, sources, 20, /*session=*/nullptr, /*promote_slru=*/false);
     const auto present = index.Inspect(host, keys[0]);
     const auto skipped = index.Inspect(host, keys[1]);
     ASSERT_TRUE(present);

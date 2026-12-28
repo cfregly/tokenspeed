@@ -61,7 +61,7 @@ std::vector<CacheGroupSpec> SharedPoolDeviceSpecs(std::span<const CacheGroupSpec
 SharedL2Pool::SharedL2Pool(std::span<const CacheGroupSpec> specs, std::int32_t prefix_granularity,
                            std::vector<std::int32_t> host_group_packing, std::int32_t num_lcm_blocks,
                            std::int32_t headroom_lcm_blocks, std::int64_t checkpoint_retention_requests,
-                           std::int32_t checkpoint_retention_leaf_distance)
+                           std::int32_t checkpoint_retention_leaf_distance, PrefixCacheEvictionConfig eviction_config)
     : unused_device_block_pool_(1, DevicePacking(specs)),
       host_block_pool_(num_lcm_blocks, CheckedHostPacking(specs, std::move(host_group_packing))),
       cache_{MakeCoordinator(
@@ -73,6 +73,11 @@ SharedL2Pool::SharedL2Pool(std::span<const CacheGroupSpec> specs, std::int32_t p
     if (headroom_lcm_blocks < 0 || headroom_lcm_blocks >= num_lcm_blocks) {
         throw std::invalid_argument("a shared L2 pool's headroom must leave room for cached blocks");
     }
+    eviction_config.Validate();
+    if (eviction_config.policy == PrefixCacheEvictionConfig::Policy::kGds) {
+        throw std::invalid_argument("a shared L2 pool does not support GDS eviction");
+    }
+    cache_.ConfigureEviction(std::move(eviction_config));
     for (std::size_t i = 0; i < specs.size(); ++i) {
         const std::int32_t packing = host_block_pool_.Packing(static_cast<std::uint32_t>(i));
         if (i == 0 || packing < headroom_packing_) {
