@@ -808,6 +808,10 @@ Scheduler::FirstChunkOutcome Scheduler::schedulePrefillFirstChunk(ExecutionPlan&
             "a junction lies inside the unmatched prompt");
 
     std::int32_t unscheduled = request->PrefillSize() - hit_tokens;
+    // An early vote is useful only when this admission can finish the prompt
+    // in the same forward. A token bound alone still permits a partial first
+    // chunk after replay, a junction cut or checkpoint materialization.
+    must_complete = must_complete || max_early_tokens > 0;
     // The ready lease and the vote are estimates. A displaced tail, lost
     // checkpoint or evicted base can enlarge the actual suffix before admission.
     if (max_early_tokens > 0 && unscheduled > max_early_tokens) return FirstChunkOutcome{};

@@ -149,7 +149,8 @@ public:
         // including after a resident chunk. Resident chunks ignore pressure.
         // False preserves ordinary admission when delay is disabled.
         bool apply_prefill_watermark;
-        // A supplemental vote bounds the entire uncached suffix at admission.
+        // A supplemental vote bounds the entire uncached suffix and requires
+        // the first admission to finish the prompt.
         // Ordinary plans have no additional limit.
         std::int32_t max_early_tokens{0};
     };

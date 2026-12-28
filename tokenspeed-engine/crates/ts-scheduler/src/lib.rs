@@ -1379,7 +1379,8 @@ impl Scheduler {
         self.plan_prefill(allow_prefill, apply_prefill_watermark, 0)
     }
 
-    /// Spend an extra prefill vote only if the full uncached suffix still fits.
+    /// Spend an extra prefill vote only if the full uncached suffix still fits
+    /// and the first forward can finish the prompt.
     pub fn plan_short_prefill(&mut self, max_tokens: i32) -> ExecutionPlan {
         assert!(max_tokens > 0);
         self.plan_prefill(true, true, max_tokens)
