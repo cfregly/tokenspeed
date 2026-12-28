@@ -110,6 +110,50 @@ inline void CheckBlockPoolInvariants(const BlockPool& pool, const char* name, st
     }
 }
 
+inline void CheckActiveParentsInvariants(const ActiveParents& active, const BlockPool& pool, const char* name,
+                                         std::vector<std::string>& violations) {
+    const bool tracks_inactive = active.TracksInactiveBound();
+    std::vector<std::uint8_t> seen;
+    if (tracks_inactive) {
+        const std::span<const std::int32_t> candidates = active.InactiveBoundParents();
+        seen.assign(static_cast<std::size_t>(pool.NumLcmBlocks()) + 1, 0);
+        for (const std::int32_t parent_id : candidates) {
+            if (parent_id <= 0 || parent_id > pool.NumLcmBlocks()) {
+                violations.push_back(std::string{name} + ": inactive bound candidate out of range");
+                continue;
+            }
+            if (seen[static_cast<std::size_t>(parent_id)] != 0) {
+                violations.push_back(std::string{name} + ": duplicate inactive bound candidate " +
+                                     std::to_string(parent_id));
+                continue;
+            }
+            seen[static_cast<std::size_t>(parent_id)] = 1;
+            if (!pool.IsParentBound(parent_id) || active.IsActive(parent_id)) {
+                violations.push_back(std::string{name} + ": invalid inactive bound candidate " +
+                                     std::to_string(parent_id));
+            }
+        }
+    }
+    std::int32_t expected_active = 0;
+    for (std::int32_t i = 0; i < pool.NumLcmBlocks(); ++i) {
+        const std::int32_t parent_id = i + 1;
+        const bool is_active = active.IsActive(parent_id);
+        if (is_active) {
+            ++expected_active;
+        }
+        if (tracks_inactive) {
+            const bool should_be_candidate = pool.IsParentBound(parent_id) && !is_active;
+            if (should_be_candidate != (seen[static_cast<std::size_t>(parent_id)] != 0)) {
+                violations.push_back(std::string{name} + ": inactive bound candidate mismatch on parent " +
+                                     std::to_string(parent_id));
+            }
+        }
+    }
+    if (expected_active != active.Count()) {
+        violations.push_back(std::string{name} + ": ActiveParents::Count drifted");
+    }
+}
+
 inline void CheckCheckpointTreeDistances(const CacheCoordinator& coordinator, std::vector<std::string>& violations) {
     const CheckpointTree& checkpoints = coordinator.Checkpoints();
     const BoundaryTree& boundaries = coordinator.Store().Boundaries();
@@ -295,6 +339,10 @@ inline std::vector<std::string> SchedulerInvariantViolations(const Scheduler& sc
     }
 
     detail::CheckCheckpointTreeDistances(coordinator, violations);
+    detail::CheckActiveParentsInvariants(store.ActiveParentGauge(), store.DevicePool(), "Device", violations);
+    if (store.HostActiveParentGauge() != nullptr && store.HostPool() != nullptr) {
+        detail::CheckActiveParentsInvariants(*store.HostActiveParentGauge(), *store.HostPool(), "Host", violations);
+    }
 
     if (scheduler.ActiveLcmBlocks() + scheduler.EmptyLcmBlocks() > scheduler.TotalLcmBlocks()) {
         violations.push_back("active and empty parents exceed the Device pool");

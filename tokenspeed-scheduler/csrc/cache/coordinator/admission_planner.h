@@ -210,6 +210,15 @@ protected:
             }
             return *constraints;
         };
+        const auto collect_protected = [](const CacheEvictionCandidates::LocationSet& locations) {
+            std::vector<CacheBlockLocation> out;
+            if (locations.empty()) {
+                return out;
+            }
+            out.reserve(locations.size());
+            locations.ForEach([&](CacheBlockLocation loc) { out.push_back(loc); });
+            return out;
+        };
         if (!fitDeviceWithEviction(device_demands, evictions, selection, /*admission_shortfall=*/nullptr,
                                    &get_constraints)) {
             if (admission_shortfall != nullptr) {
@@ -218,14 +227,20 @@ protected:
                 // TierEvictionPlanner check so pure Device OOM never falsely
                 // reports a Host shortfall and triggers CapacityAbort.
                 bool host_fits = ShadowOccupancy{*host_pool_, groups_}.Fits(host_demands);
+                std::vector<CacheBlockLocation> host_protected;
                 if (!host_fits) {
                     const AdmissionCandidateConstraints& host_constraints = get_constraints();
                     std::optional<TierEvictionPlanner> host_planner;
                     host_fits = planHostEviction(host_demands, host_constraints.host_protected_locations, host_planner);
+                    if (!host_fits) {
+                        host_protected = collect_protected(host_constraints.host_protected_locations);
+                    }
                 }
                 *admission_shortfall = AdmissionShortfall{
                     .device = true,
                     .host = !host_fits,
+                    .host_demands = !host_fits ? std::move(host_demands) : std::vector<BlockPlacementDemand>{},
+                    .host_protected_locations = std::move(host_protected),
                 };
             }
             return false;
@@ -235,6 +250,8 @@ protected:
                 *admission_shortfall = AdmissionShortfall{
                     .device = false,
                     .host = true,
+                    .host_demands = std::move(host_demands),
+                    .host_protected_locations = collect_protected(get_constraints().host_protected_locations),
                 };
             }
             return false;

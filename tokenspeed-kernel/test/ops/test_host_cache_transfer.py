@@ -604,9 +604,13 @@ def test_work_sizing_does_not_read_static_tensor_again(monkeypatch):
         torch.Tensor, "tolist", side_effect=AssertionError("static tensor read")
     ):
         assert (
-            module._block_work_items(
-                geometry, workspace, geometry_offset=0, num_geometry_rows=3
-            )
+            module._slice_work(
+                geometry,
+                workspace,
+                geometry_offset=0,
+                num_geometry_rows=3,
+                dma_groups=frozenset(),
+            )[2]
             == 2
         )
 
@@ -974,6 +978,7 @@ def test_block_dma_expands_ranges_without_binding_device_metadata(
         ANY,
         ranges,
         None,
+        host_chunk_boundaries=(),
     )
     workspace.bind_addresses.assert_not_called()
     workspace.commit_block_transfers.assert_not_called()
@@ -1951,4 +1956,463 @@ def test_staged_dma_coalesces_contiguous_extents_and_drains_per_chunk(monkeypatc
     assert native_batches == [
         ("d2h", (32, 32), 3, 71),
         ("h2d", (32, 32), 3, 71),
+    ]
+
+
+def test_coalesce_dma_ranges_merges_adjacent_and_respects_host_chunk_boundaries():
+    module = _load_host_transfer_contract_module()
+    coalesce = module._coalesce_dma_ranges
+
+    # Adjacent fields on same buffer + out-of-order consecutive blocks coalesce;
+    # gaps on Device, gaps on Host, or different buffer indices stay distinct.
+    ranges = (
+        (0, 64, 64, 64),
+        (0, 0, 0, 64),
+        (0, 128, 128, 128),
+        (0, 512, 256, 64),
+        (0, 576, 400, 64),
+        (1, 0, 0, 128),
+    )
+    assert coalesce(ranges) == (
+        (0, 0, 0, 256),
+        (0, 512, 256, 64),
+        (0, 576, 400, 64),
+        (1, 0, 0, 128),
+    )
+    assert coalesce(()) == ()
+    assert coalesce(((0, 16, 32, 64),)) == ((0, 16, 32, 64),)
+
+    # Phase-shifted and non-uniform registration boundaries split coalescing.
+    chunked = (
+        (0, 0, 0, 6144),
+        (0, 6144, 6144, 6144),
+        (0, 12288, 12288, 6144),
+        (0, 18432, 18432, 6144),
+    )
+    assert coalesce(chunked) == ((0, 0, 0, 24576),)
+    assert coalesce(chunked, host_chunk_boundaries=(6144, 18432)) == (
+        (0, 0, 0, 6144),
+        (0, 6144, 6144, 12288),
+        (0, 18432, 18432, 6144),
+    )
+    assert coalesce(chunked, host_chunk_boundaries=(12288, 18432)) == (
+        (0, 0, 0, 12288),
+        (0, 12288, 12288, 6144),
+        (0, 18432, 18432, 6144),
+    )
+
+
+def test_hybrid_geometry_mode_and_dispatch_contract(monkeypatch):
+    module = _load_host_transfer_contract_module()
+    monkeypatch.setattr(module, "layer_ready_ptx_supported", lambda: True)
+
+    with pytest.raises(ValueError, match="layer_ready=True"):
+        module.HostTransferMode("hybrid", layer_ready=True)
+
+    fake_cuda = SimpleNamespace(type="cuda", index=0)
+    fake_buf0 = SimpleNamespace(device=fake_cuda, data_ptr=lambda: 0x100000)
+    fake_buf1 = SimpleNamespace(device=fake_cuda, data_ptr=lambda: 0x200000)
+    host_buf = torch.empty(16, dtype=torch.uint8)
+    ws_mode = module.HostTransferWorkspace()
+    ws_mode.bind_addresses = MagicMock(return_value="addr_table")
+    mode_hybrid = ws_mode.prepare_backend(
+        (fake_buf0, fake_buf1), host_buf, backend="hybrid"
+    )
+    assert mode_hybrid == module.HostTransferMode("hybrid", layer_ready=False)
+    assert mode_hybrid.uses_device_tables is True
+    mode_auto = ws_mode.prepare_backend(
+        (fake_buf0, fake_buf1), host_buf, backend="auto"
+    )
+    assert mode_auto == module.HostTransferMode("triton", layer_ready=True)
+
+    # Layer 0 mixes >= 256 KiB group 0 and < 256 KiB group 1;
+    # Layer 1 has only group 0; Layer 2 has only group 1.
+    large = module.HYBRID_DMA_FIELD_BYTES_THRESHOLD * 2
+    small = 4096
+    geometry = module.build_host_transfer_geometry(
+        rows=(
+            (0, 0, 0, large, large, 0, 1, large),
+            (1, 1, 0, small, small, 0, 2, small),
+            (0, 0, 0, large, large, 0, 1, large),
+            (1, 1, 0, small, small, 0, 2, small),
+        ),
+        layer_slices=((0, 2), (2, 1), (3, 1)),
+        group_packing=(1, 2),
+        host_group_packing=(1, 2),
+        host_lcm_block_bytes=large,
+        num_host_lcm_blocks=4,
+        num_device_lcm_blocks=4,
+        num_device_buffers=2,
+    ).bind(torch.device("cpu"), non_blocking=False)
+
+    assert geometry.hybrid_dma_groups() == frozenset({0})
+    assert geometry.hybrid_kernel_row_prefix == (0, 0, 1, 1, 2)
+    assert geometry.hybrid_kernel_device_rows.shape == (2, 8)
+    assert geometry.batch_uses_kernel_transfer(((0, 1, 1),), backend="hybrid") is False
+    assert geometry.batch_uses_kernel_transfer(((1, 1, 1),), backend="hybrid") is True
+    assert (
+        geometry.batch_uses_kernel_transfer(((0, 1, 1), (1, 1, 1)), backend="hybrid")
+        is True
+    )
+    assert geometry.batch_uses_kernel_transfer(((0, 1, 1),), backend="dma") is False
+    assert geometry.batch_uses_kernel_transfer(((0, 1, 1),), backend="auto") is True
+
+    with pytest.raises(ValueError, match="bound together"):
+        module.replace(geometry, hybrid_kernel_device_rows=None)
+
+    # 1) Pure large-slab batch under hybrid -> DMA only, 0 Triton launches, no Host mapping.
+    ws_dma = module.HostTransferWorkspace()
+    n_dma, _ = ws_dma.load_block_transfers(((0, 1, 1), (0, 2, 2)), geometry=geometry)
+    call_order: list[tuple] = []
+
+    def _fake_triton(_addr, rows_table, *_args, **kwargs):
+        call_order.append(
+            (
+                "triton",
+                rows_table.data_ptr(),
+                kwargs["geometry_offset"],
+                kwargs["num_geometry_rows"],
+            )
+        )
+
+    def _fake_dma(_direction, _dev_bufs, _host_buf, ranges, *_args, **_kwargs):
+        call_order.append(("dma", ranges))
+
+    monkeypatch.setattr(module, "_transfer_cache_blocks_triton", _fake_triton)
+    monkeypatch.setattr(module, "_transfer_cache_ranges", _fake_dma)
+    ws_dma.bind_addresses = MagicMock(
+        side_effect=AssertionError("pure large-slab hybrid must not map Host")
+    )
+    cpu_bufs = (torch.empty(1, dtype=torch.uint8), torch.empty(1, dtype=torch.uint8))
+    module.transfer_cache_blocks(
+        "d2h",
+        cpu_bufs,
+        host_buf,
+        geometry,
+        ws_dma,
+        stream=None,
+        num_blocks=n_dma,
+        geometry_offset=0,
+        num_geometry_rows=4,
+        backend="hybrid",
+        grid_cap=None,
+        layer_ready_flags=None,
+    )
+    assert len(call_order) == 1 and call_order[0][0] == "dma"
+    assert len(call_order[0][1]) == 4
+
+    # 2) Layer-by-layer mixed batch: small Triton launches BEFORE large DMA,
+    #    pure-large layer uses DMA only, pure-small layer uses hybrid_kernel_device_rows only.
+    call_order.clear()
+    ws_mix, n_mix = _committed_block_workspace(module, geometry, ((0, 1, 1), (1, 2, 3)))
+    ws_mix.bind_addresses = MagicMock(return_value="addr_table")
+    for offset, count in geometry.layer_slices:
+        module.transfer_cache_blocks(
+            "h2d",
+            cpu_bufs,
+            host_buf,
+            geometry,
+            ws_mix,
+            stream=None,
+            num_blocks=n_mix,
+            geometry_offset=offset,
+            num_geometry_rows=count,
+            backend="hybrid",
+            grid_cap=None,
+            layer_ready_flags=None,
+        )
+    k_ptr = geometry.hybrid_kernel_device_rows.data_ptr()
+    assert k_ptr != geometry.device_rows.data_ptr()
+    assert call_order == [
+        ("triton", k_ptr, 0, 1),
+        ("dma", ((0, large, 0, large),)),
+        ("dma", ((0, large, 0, large),)),
+        ("triton", k_ptr, 1, 1),
+    ]
+
+    # 3) Flagged H2D is rejected under hybrid consistently with HostTransferMode.
+    flags = ws_mix.prepare_layer_ready(3, torch.device("cpu"))
+    with pytest.raises(ValueError, match="hybrid.*layer_ready_flags"):
+        module.transfer_cache_blocks(
+            "h2d",
+            cpu_bufs,
+            host_buf,
+            geometry,
+            ws_mix,
+            stream=None,
+            num_blocks=n_mix,
+            geometry_offset=0,
+            num_geometry_rows=4,
+            backend="hybrid",
+            grid_cap=None,
+            layer_ready_flags=flags,
+        )
+
+
+@requires_cuda
+def test_hybrid_backend_cuda_round_trip_mixed_large_slab_and_small_fields():
+    from tokenspeed_kernel.ops.kvcache.triton import _transfer_cache_blocks_kernel
+    from utils import assert_no_triton_compile
+
+    module = _load_host_transfer_contract_module()
+    # Group 0: KDA-like 512 KiB slab split across two adjacent 256 KiB fields.
+    # Group 1: two 4 KiB small-field layers (< 256 KiB, mapped-Host Triton).
+    field_a = 256 * 1024
+    field_b = 256 * 1024
+    kda_block = field_a + field_b
+    meta_field = 4096
+    geometry = module.build_host_transfer_geometry(
+        rows=(
+            (0, 0, 0, kda_block, kda_block, 0, 1, field_a),
+            (0, 0, field_a, kda_block, kda_block, field_a, 1, field_b),
+            (1, 1, 0, meta_field * 2, meta_field * 2, 0, 4, meta_field),
+            (
+                1,
+                1,
+                meta_field,
+                meta_field * 2,
+                meta_field * 2,
+                meta_field,
+                4,
+                meta_field,
+            ),
+        ),
+        layer_slices=((0, 3), (3, 1)),
+        group_packing=(1, 4),
+        host_group_packing=(1, 4),
+        host_lcm_block_bytes=kda_block,
+        num_host_lcm_blocks=6,
+        num_device_lcm_blocks=6,
+        num_device_buffers=2,
+    )
+    assert geometry.hybrid_dma_groups() == frozenset({0})
+
+    gen = torch.Generator().manual_seed(77)
+    init_kda = torch.randint(0, 256, (7 * kda_block,), dtype=torch.uint8, generator=gen)
+    init_meta = torch.randint(
+        0, 256, (25 * meta_field * 2,), dtype=torch.uint8, generator=gen
+    )
+    dev_kda = init_kda.cuda()
+    dev_meta = init_meta.cuda()
+    host = torch.full((6 * kda_block,), 0xA5, dtype=torch.uint8, pin_memory=True)
+
+    # Group 0 has contiguous blocks (1->1, 2->2) PLUS non-contiguous (4->5):
+    # 6 raw ranges coalesce into 2 spans (1 MiB + 512 KiB) so real GPU
+    # cudaMemcpyBatchAsync runs! Group 1 blocks (3->13, 6->15) live in parent 4.
+    transfers = ((0, 1, 1), (0, 2, 2), (0, 4, 5), (1, 3, 13), (1, 6, 15))
+    workspace = module.HostTransferWorkspace()
+    count, _ = workspace.load_block_transfers(transfers, geometry=geometry)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        bound = geometry.bind(dev_kda.device, non_blocking=True)
+        workspace.commit_block_transfers(count, dev_kda.device, non_blocking=True)
+
+    # Warm D2H and H2D Triton specializations on full geometry once before multi-slice check.
+    for direction in ("d2h", "h2d"):
+        module.transfer_cache_blocks(
+            direction,
+            (dev_kda, dev_meta),
+            host,
+            bound,
+            workspace,
+            stream,
+            num_blocks=count,
+            geometry_offset=0,
+            num_geometry_rows=4,
+            backend="hybrid",
+            grid_cap=4,
+            layer_ready_flags=None,
+        )
+    stream.synchronize()
+
+    host.fill_(0xA5)
+    with torch.cuda.stream(stream):
+        dev_kda.copy_(init_kda, non_blocking=True)
+        dev_meta.copy_(init_meta, non_blocking=True)
+
+    with assert_no_triton_compile(_transfer_cache_blocks_kernel):
+        for offset, rows in bound.layer_slices:
+            module.transfer_cache_blocks(
+                "d2h",
+                (dev_kda, dev_meta),
+                host,
+                bound,
+                workspace,
+                stream,
+                num_blocks=count,
+                geometry_offset=offset,
+                num_geometry_rows=rows,
+                backend="hybrid",
+                grid_cap=4,
+                layer_ready_flags=None,
+            )
+        stream.synchronize()
+
+        expected_host = torch.full((6 * kda_block,), 0xA5, dtype=torch.uint8)
+        expected_host[0 : 2 * kda_block] = init_kda[kda_block : 3 * kda_block]
+        expected_host[4 * kda_block : 5 * kda_block] = init_kda[
+            4 * kda_block : 5 * kda_block
+        ]
+        # Host parent 4 starts at 3 * kda_block; child 0 -> block 13, child 2 -> block 15.
+        p4 = 3 * kda_block
+        meta_block = meta_field * 2
+        expected_host[p4 : p4 + meta_block] = init_meta[3 * meta_block : 4 * meta_block]
+        expected_host[p4 + 2 * meta_block : p4 + 3 * meta_block] = init_meta[
+            6 * meta_block : 7 * meta_block
+        ]
+        assert torch.equal(host, expected_host)
+
+        with torch.cuda.stream(stream):
+            dev_kda.fill_(0x3C)
+            dev_meta.fill_(0x3C)
+        for offset, rows in bound.layer_slices:
+            module.transfer_cache_blocks(
+                "h2d",
+                (dev_kda, dev_meta),
+                host,
+                bound,
+                workspace,
+                stream,
+                num_blocks=count,
+                geometry_offset=offset,
+                num_geometry_rows=rows,
+                backend="hybrid",
+                grid_cap=4,
+                layer_ready_flags=None,
+            )
+        stream.synchronize()
+
+    expected_kda = torch.full_like(init_kda, 0x3C)
+    expected_kda[kda_block : 3 * kda_block] = init_kda[kda_block : 3 * kda_block]
+    expected_kda[4 * kda_block : 5 * kda_block] = init_kda[
+        4 * kda_block : 5 * kda_block
+    ]
+    expected_meta = torch.full_like(init_meta, 0x3C)
+    expected_meta[3 * meta_block : 4 * meta_block] = init_meta[
+        3 * meta_block : 4 * meta_block
+    ]
+    expected_meta[6 * meta_block : 7 * meta_block] = init_meta[
+        6 * meta_block : 7 * meta_block
+    ]
+    assert torch.equal(dev_kda.cpu(), expected_kda)
+    assert torch.equal(dev_meta.cpu(), expected_meta)
+
+
+def test_cuda_memcpy_batch_async_abi_and_boundary_recovery(monkeypatch):
+    from contextlib import nullcontext
+
+    from tokenspeed_kernel.thirdparty.cuda import memcpy as cuda_memcpy
+
+    class _Err:
+        cudaSuccess = 0
+        cudaErrorInvalidValue = 1
+        cudaErrorNotSupported = 801
+        cudaErrorCallRequiresNewerDriver = 805
+
+    class _Attr:
+        srcAccessOrder = 0
+        flags = 0
+
+    cleared = 0
+
+    def _clear():
+        nonlocal cleared
+        cleared += 1
+        return (0,)
+
+    cudart = SimpleNamespace(
+        cudaError_t=_Err,
+        cudaMemcpyKind=SimpleNamespace(
+            cudaMemcpyHostToDevice=1, cudaMemcpyDeviceToHost=2
+        ),
+        cudaMemcpySrcAccessOrder=SimpleNamespace(cudaMemcpySrcAccessOrderStream=2),
+        cudaMemcpyFlags=SimpleNamespace(cudaMemcpyFlagPreferOverlapWithCompute=1),
+        cudaMemcpyAttributes=_Attr,
+        cudaGetLastError=_clear,
+        cudaMemcpyBatchAsync=MagicMock(return_value=(0,)),
+        cudaMemcpyAsync=MagicMock(return_value=(0,)),
+    )
+    fake_stream = SimpleNamespace(cuda_stream=0x1234)
+    fake_device = SimpleNamespace(type="cuda", index=0)
+    monkeypatch.setattr(cuda_memcpy.torch.cuda, "device", lambda _d: nullcontext())
+    call_kwargs = dict(
+        dst_addrs=[0x20000, 0x22000],
+        src_addrs=[0x10000, 0x12000],
+        sizes=[4096, 4096],
+        direction="d2h",
+        device=fake_device,
+        stream=fake_stream,
+        expand_range=None,
+    )
+
+    # 1) CUDA 13.0+ 1-tuple and CUDA 12.8/12.9 2-tuple returns both succeed with cached attrs.
+    for ret in ((0,), (0, 0)):
+        cudart.cudaMemcpyBatchAsync = MagicMock(return_value=ret)
+        rt = cuda_memcpy._build_runtime(cudart)
+        monkeypatch.setattr(cuda_memcpy, "_load_cuda_runtime", lambda r=rt: r)
+        assert cuda_memcpy.cuda_memcpy_batch_async(**call_kwargs) is True
+        assert rt.batch_supported is True
+
+    # 2) Unsupported driver error or TypeError clears last error and downgrades to cudaMemcpyAsync.
+    for batch_impl in (
+        MagicMock(return_value=(_Err.cudaErrorNotSupported,)),
+        MagicMock(side_effect=TypeError("abi mismatch")),
+    ):
+        cudart.cudaMemcpyBatchAsync = batch_impl
+        cudart.cudaMemcpyAsync = MagicMock(return_value=(0,))
+        rt = cuda_memcpy._build_runtime(cudart)
+        monkeypatch.setattr(cuda_memcpy, "_load_cuda_runtime", lambda r=rt: r)
+        assert cuda_memcpy.cuda_memcpy_batch_async(**call_kwargs) is True
+        assert rt.batch_supported is False
+        assert cudart.cudaMemcpyAsync.call_count == 2
+    assert cleared == 1
+
+    # 3) Coalesced batch InvalidValue returns False for raw retry; per-range expands only failing span.
+    cudart.cudaMemcpyBatchAsync = MagicMock(
+        return_value=(_Err.cudaErrorInvalidValue, 1)
+    )
+    rt = cuda_memcpy._build_runtime(cudart)
+    monkeypatch.setattr(cuda_memcpy, "_load_cuda_runtime", lambda: rt)
+    assert (
+        cuda_memcpy.cuda_memcpy_batch_async(
+            **{**call_kwargs, "expand_range": lambda _i: ([], [], [])}
+        )
+        is False
+    )
+    assert cleared == 2
+
+    copied: list[tuple[int, int, int]] = []
+
+    def _per_range(dst, src, size, _kind, _stream):
+        if dst == 0x22000 and size == 8192:
+            return (_Err.cudaErrorInvalidValue,)
+        copied.append((dst, src, size))
+        return (0,)
+
+    cudart.cudaMemcpyAsync = _per_range
+    rt = cuda_memcpy._build_runtime(cudart)
+    rt.batch_supported = False
+    monkeypatch.setattr(cuda_memcpy, "_load_cuda_runtime", lambda: rt)
+    assert (
+        cuda_memcpy.cuda_memcpy_batch_async(
+            dst_addrs=[0x20000, 0x22000],
+            src_addrs=[0x10000, 0x12000],
+            sizes=[8192, 8192],
+            direction="d2h",
+            device=fake_device,
+            stream=fake_stream,
+            expand_range=lambda i: (
+                ([0x22000, 0x23000], [0x12000, 0x13000], [4096, 4096])
+                if i == 1
+                else ([], [], [])
+            ),
+        )
+        is True
+    )
+    assert cleared == 3
+    assert copied == [
+        (0x20000, 0x10000, 8192),
+        (0x22000, 0x12000, 4096),
+        (0x23000, 0x13000, 4096),
     ]

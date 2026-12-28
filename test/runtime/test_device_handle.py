@@ -413,6 +413,8 @@ def _plan(
     return SimpleNamespace(
         pages_to_zero={"kv": list(pages_to_zero), "state": []},
         pages_to_copy_arrays=lambda: copies,
+        host_pages_to_copy_arrays=dict,
+        host_compacted_request_slots=(),
         state_folds_arrays=lambda: folds,
         cache=list(cache),
         remote_decode=remote_decode,
@@ -452,6 +454,7 @@ class _SnapshotBatch:
         self.group_ids = [[0] for _ in rows]
         self.src_pages = [[2] for _ in rows]
         self.dst_pages = [[3] for _ in rows]
+        self.source_pinned = [False for _ in rows]
 
 
 class _RestoreBatch:
@@ -2049,12 +2052,16 @@ def test_device_consumes_the_explicit_snapshot_without_reading_plan_cache():
     class Plan:
         def __init__(self):
             self.pages_to_zero = {}
+            self.host_compacted_request_slots = ()
             self.remote_decode = None
             self.remote_prefill = None
             self.state_commit_fence = None
             self.reads = 0
 
         def pages_to_copy_arrays(self):
+            return {}
+
+        def host_pages_to_copy_arrays(self):
             return {}
 
         def state_folds_arrays(self):

@@ -128,7 +128,7 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
                      &checkpoints_},
       groups_{std::move(groups)},
       metadata_{buildGroupMetadata(groups_, prefix_granularity)},
-      active_parents_{pool} {
+      active_parents_{pool, ActiveParents::InactiveBoundTracking::kEnabled} {
     // These bindings change pool/index state only after all group metadata is valid.
     _assert(!write_back_evictions || groups_.size() <= 64, "writing evictions back supports up to 64 cache groups");
     // Host writes back to Disk, and Disk feeds only Host.
@@ -137,7 +137,8 @@ CacheStore::CacheStore(std::vector<CacheGroup> groups, std::int32_t prefix_granu
     _assert(!metadata_.has_host_primary_groups || host_pool_ != nullptr,
             "primary_tier=Host cache groups require a Host pool");
     if (metadata_.has_host_primary_groups) {
-        host_active_parents_.emplace(*host_pool_);
+        host_pool_->EnableSlotGenerations();
+        host_active_parents_.emplace(*host_pool_, ActiveParents::InactiveBoundTracking::kDisabled);
     }
     // Bound the cost of maintaining a boundary's small, ordered member list.
     constexpr std::int32_t kMaxRankedBlocksPerPage = 32;

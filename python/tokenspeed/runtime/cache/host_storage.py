@@ -705,6 +705,30 @@ class HostCacheStorage:
             return ()
         return self._registered_backing.registration_chunks
 
+    @property
+    def host_chunk_boundaries(self) -> tuple[int, ...]:
+        """Return sorted interior ``host_buffer``-relative CUDA registration boundaries."""
+        host_base = self.host_buffer.data_ptr()
+        host_len = self.host_buffer_bytes
+        chunks = self.cuda_registration_chunks()
+        if chunks:
+            boundaries: list[int] = []
+            for addr, size in chunks:
+                end_rel = addr + size - host_base
+                if 0 < end_rel < host_len:
+                    boundaries.append(end_rel)
+            return tuple(sorted(set(boundaries)))
+        if self.register_chunk_bytes > 0:
+            full_base = self._full_buffer.data_ptr()
+            offset_in_full = host_base - full_base
+            chunk = self.register_chunk_bytes
+            first_end = ((offset_in_full // chunk) + 1) * chunk
+            return tuple(
+                end - offset_in_full
+                for end in range(first_end, offset_in_full + host_len, chunk)
+            )
+        return ()
+
     def release_physical_pages(self, *, synchronized: bool = False) -> bool:
         """Unpin and return Host pages while keeping tensor virtual addresses."""
         if self._registered_backing is None:
@@ -819,6 +843,13 @@ class HostCacheStorage:
             waves.append(ready)
             pending = next_pending
         return waves, pending
+
+    def copy_byte_range_waves(
+        self, block_pairs_by_group: Mapping[str, Sequence[tuple[int, int]] | Any]
+    ) -> tuple[list[list[tuple[int, int, int]]], bool]:
+        """Plan wave-safe ``(src_offset, dst_offset, size)`` ranges for async copy."""
+        waves, remaining = self._plan_copy_waves(block_pairs_by_group)
+        return waves, bool(remaining)
 
     def copy_blocks(
         self, block_pairs_by_group: Mapping[str, Sequence[tuple[int, int]] | Any]

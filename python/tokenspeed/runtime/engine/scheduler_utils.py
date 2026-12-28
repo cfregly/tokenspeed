@@ -204,6 +204,8 @@ def make_config(
     kv_cache_proactive_eviction_fraction: float | None = None,
     shared_l2_config: SharedL2Config | None = None,
     retraction_parent_reserve: int = 0,
+    async_retract_device_headroom_parents: int = 0,
+    host_affinity_threshold_pages: int = 32,
 ) -> SchedulerConfig:
     """Build the C++ scheduler's configuration.
 
@@ -357,6 +359,12 @@ def make_config(
             (``--shared-l2-config``), the scheduler's limits on its writes, a
             ``SharedL2Config``: the Host pages are then the pool's proxy and
             hold no bytes. None without a pool.
+        retraction_parent_reserve: Host parent pages reserved for retraction
+            snapshots inside a unified Host pool.
+        async_retract_device_headroom_parents: Device parent headroom kept free
+            for proactive asynchronous source-pinned retractions (0 disables).
+        host_affinity_threshold_pages: Minimum resident Host pages before
+            affinity-aware retraction/eviction prefers keeping pages in Host.
     """
     if prefill_scheduling_policy is not None and enable_short_prefill_first:
         raise ValueError(
@@ -392,6 +400,24 @@ def make_config(
             f"num_snapshot_pages={num_snapshot_pages}, "
             f"max_retracted_requests={max_retracted_requests}."
         )
+    if (
+        isinstance(async_retract_device_headroom_parents, bool)
+        or not isinstance(async_retract_device_headroom_parents, int)
+        or not 0 <= async_retract_device_headroom_parents <= (1 << 31) - 1
+    ):
+        raise ValueError(
+            "async_retract_device_headroom_parents must fit a non-negative int32; "
+            f"got {async_retract_device_headroom_parents!r}."
+        )
+    if (
+        isinstance(host_affinity_threshold_pages, bool)
+        or not isinstance(host_affinity_threshold_pages, int)
+        or not 1 <= host_affinity_threshold_pages <= (1 << 31) - 1
+    ):
+        raise ValueError(
+            "host_affinity_threshold_pages must fit a positive int32; "
+            f"got {host_affinity_threshold_pages!r}."
+        )
     if (storage_config is not None) != enable_l3_storage:
         raise ValueError("storage_config is required exactly when L3 is enabled")
     if prefill_chunk_yield_tokens < 0:
@@ -412,6 +438,8 @@ def make_config(
     cfg.num_snapshot_pages = num_snapshot_pages
     cfg.host_group_packing = list(host_group_packing)
     cfg.retraction_parent_reserve = retraction_parent_reserve
+    cfg.async_retract_device_headroom_parents = async_retract_device_headroom_parents
+    cfg.host_affinity_threshold_pages = host_affinity_threshold_pages
     cfg.max_retracted_requests = max_retracted_requests
     cfg.debug_force_retraction_interval = debug_force_retraction_interval
     cfg.debug_force_retraction_max_per_request = debug_force_retraction_max_per_request
@@ -714,7 +742,7 @@ def snapshot_ops_from_wire(
     op, *, request_admission: Callable[[str], int]
 ) -> list[SnapshotOp]:
     """One ``SnapshotOp`` per request of a ``Cache.SnapshotOp`` batch."""
-    rows = _check_batch_rows(op, _snapshot_batch_columns(op))
+    rows = _check_batch_rows(op, _snapshot_batch_columns(op) + (op.source_pinned,))
     return [
         SnapshotOp(
             op_id=int(op.op_ids[i]),
@@ -730,6 +758,7 @@ def snapshot_ops_from_wire(
                 None,
                 None,
             ),
+            source_pinned=bool(op.source_pinned[i]),
         )
         for i in range(rows)
     ]

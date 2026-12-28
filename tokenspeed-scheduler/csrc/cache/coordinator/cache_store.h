@@ -143,16 +143,16 @@ public:
     CacheTier PrimaryTier(std::size_t group_index) const noexcept { return groups_[group_index].Spec().primary_tier; }
     bool IsHostPrimary(std::size_t group_index) const noexcept { return PrimaryTier(group_index) == CacheTier::kHost; }
     bool HasHostPrimaryGroups() const noexcept { return metadata_.has_host_primary_groups; }
-    BlockPool& PrimaryPool(std::size_t group_index) {
+    BlockPool& PrimaryPool(std::size_t group_index) noexcept {
         if (IsHostPrimary(group_index)) {
-            _assert(host_pool_ != nullptr, "Host-primary group requires a Host BlockPool");
+            FatalCheck(host_pool_ != nullptr, "Host-primary group requires a Host pool");
             return *host_pool_;
         }
         return pool_;
     }
-    const BlockPool& PrimaryPool(std::size_t group_index) const {
+    const BlockPool& PrimaryPool(std::size_t group_index) const noexcept {
         if (IsHostPrimary(group_index)) {
-            _assert(host_pool_ != nullptr, "Host-primary group requires a Host BlockPool");
+            FatalCheck(host_pool_ != nullptr, "Host-primary group requires a Host pool");
             return *host_pool_;
         }
         return pool_;
@@ -176,9 +176,9 @@ public:
     const ActiveParents* HostActiveParentGauge() const noexcept {
         return host_active_parents_ ? &*host_active_parents_ : nullptr;
     }
-    ActiveParents& ActiveParentGaugeForGroup(std::size_t group_index) {
+    ActiveParents& ActiveParentGaugeForGroup(std::size_t group_index) noexcept {
         if (IsHostPrimary(group_index)) {
-            _assert(host_active_parents_.has_value(), "Host-primary group requires a Host ActiveParents gauge");
+            FatalCheck(host_active_parents_.has_value(), "Host-primary group requires a Host active-parent gauge");
             return *host_active_parents_;
         }
         return active_parents_;

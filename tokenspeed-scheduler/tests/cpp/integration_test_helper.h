@@ -52,6 +52,7 @@ struct SchedulerTestAccess {
     }
     static CacheCoordinator& Coordinator(Scheduler& scheduler) { return scheduler.coordinator_; }
     static const CacheCoordinator& Coordinator(const Scheduler& scheduler) { return scheduler.coordinator_; }
+    static const TierTransferManager& TierTransfers(const Scheduler& scheduler) { return scheduler.tier_transfers_; }
     static StorageTransferManager& Storage(Scheduler& scheduler) { return *scheduler.storage_transfers_; }
     static const BlockPool& Pool(const Scheduler& scheduler) { return scheduler.block_pool_; }
     static BlockPool& Pool(Scheduler& scheduler) { return scheduler.block_pool_; }
@@ -82,7 +83,8 @@ struct SchedulerTestAccess {
         Scheduler::PlanBuild build{plan,
                                    Scheduler::PlanOptions{.allow_prefill = true, .apply_prefill_watermark = false}};
         std::vector<WriteBackOperation> write_back_operations;
-        const std::optional<ImageShortfall> shortfall = scheduler.retractVictim(*victim, build, write_back_operations);
+        const std::optional<ImageShortfall> shortfall =
+            scheduler.retractVictim(*victim, build, write_back_operations, StoreSourceGuard::kStreamOrdered);
         if (shortfall) {
             scheduler.onImageDoesNotFit(*victim, *shortfall, build);
         }

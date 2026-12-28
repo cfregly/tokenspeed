@@ -163,7 +163,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 import torch
 from tokenspeed_engine.scheduler import Cache
-from tokenspeed_kernel.ops.kvcache import zero_byte_ranges
+from tokenspeed_kernel.ops.kvcache import copy_byte_ranges, zero_byte_ranges
 from tokenspeed_kernel.platform import current_platform
 from torch.utils._python_dispatch import TorchDispatchMode
 
@@ -699,6 +699,48 @@ class DeviceHandle:
             )
         self._replay_retirements.append((event, retirement_id, staged_slots))
 
+    def _run_host_storage_op(
+        self,
+        executor,
+        arena,
+        host_l2,
+        *,
+        op_name: str,
+        gpu_waves: Callable[[], Sequence[list] | None],
+        gpu_apply: Callable[[torch.Tensor, list], None],
+        cpu_apply: Callable[[], None],
+    ) -> None:
+        """Run a Host-primary block copy or zero via CuTeDSL or drained CPU fallback."""
+        if host_l2 is None or host_l2.host_storage is None:
+            raise RuntimeError(
+                f"Host-primary block {op_name} requires a unified HostCacheStorage"
+            )
+        if torch.device(executor.device).type == "cpu":
+            cpu_apply()
+            return
+        waves = gpu_waves() if can_use_cute_host_byte_ops(executor.device) else None
+        if waves is not None:
+            if waves:
+                executor.default_stream.wait_stream(executor.execution_stream)
+                offload = arena.offload if isinstance(arena, CacheArena) else None
+                if offload is not None:
+                    executor.default_stream.wait_stream(offload.write_stream)
+                    executor.default_stream.wait_stream(offload.prefetch_stream)
+                # Wait on execution and offload streams only; l2 streams touch
+                # pinned Device-primary Host blocks disjoint from Host-primary ops.
+                with executor.device_module.stream(executor.default_stream):
+                    for wave in waves:
+                        gpu_apply(host_l2.host_storage.host_buffer, wave)
+                executor.execution_stream.wait_stream(executor.default_stream)
+            return
+        _drain_gpu_for_cpu_host_ops(
+            executor,
+            arena,
+            host_l2,
+            reason=f"drain GPU writers before CPU HostCacheStorage safe-point block {op_name}",
+        )
+        cpu_apply()
+
     def execute(
         self,
         execution_plan,
@@ -803,16 +845,12 @@ class DeviceHandle:
             for group_id, pairs in execution_plan.pages_to_copy_arrays().items()
             if len(pairs)
         }
-        host_copies = (
-            {gid: pairs for gid, pairs in copies.items() if gid in host_primary_ids}
-            if host_primary_ids
-            else {}
-        )
-        device_copies = (
-            {gid: pairs for gid, pairs in copies.items() if gid not in host_primary_ids}
-            if host_primary_ids
-            else copies
-        )
+        host_copies = {
+            group_id: pairs
+            for group_id, pairs in execution_plan.host_pages_to_copy_arrays().items()
+            if len(pairs)
+        }
+        compacted_slots = tuple(execution_plan.host_compacted_request_slots)
         # The plan lists every group, empty or not; only groups with pages
         # are work, so an idle round launches no zeroing.
         pages = {
@@ -844,6 +882,8 @@ class DeviceHandle:
         if (
             cache_ops
             or copies
+            or host_copies
+            or compacted_slots
             or pages
             or folds
             or fence is not None
@@ -864,18 +904,24 @@ class DeviceHandle:
             )
         arena = self._arena()
         if host_copies:
-            if host_l2 is None or host_l2.host_storage is None:
-                raise RuntimeError(
-                    "Host-primary block copies require a unified HostCacheStorage"
+
+            def _copy_gpu_waves():
+                waves, has_cycle = host_l2.host_storage.copy_byte_range_waves(
+                    host_copies
                 )
-            if torch.device(executor.device).type != "cpu":
-                _drain_gpu_for_cpu_host_ops(
-                    executor,
-                    arena,
-                    host_l2,
-                    reason="drain GPU writers before CPU HostCacheStorage block copies",
-                )
-            host_l2.host_storage.copy_blocks(host_copies)
+                return None if has_cycle else waves
+
+            self._run_host_storage_op(
+                executor,
+                arena,
+                host_l2,
+                op_name="copies",
+                gpu_waves=_copy_gpu_waves,
+                gpu_apply=lambda buf, wave: copy_byte_ranges(
+                    buf, wave, device=executor.device
+                ),
+                cpu_apply=lambda: host_l2.host_storage.copy_blocks(host_copies),
+            )
         if l2 is not None and cache_ops:
             # Ahead of the zeroing: a stream-ordered store's sources may be
             # this very plan's pages_to_zero, and its fence lands on the
@@ -891,8 +937,8 @@ class DeviceHandle:
         # this plan re-grants (and zeroes); its destination is already in the
         # hitter's table and is never zeroed. Stream order on the default
         # stream, behind the execution stream, is the whole argument.
-        if device_copies:
-            executor.copy_cache_pages(device_copies)
+        if copies:
+            executor.copy_cache_pages(copies)
         if fence is not None:
             # A peer reads from outside the streams: the scheduler lets it pin
             # the pages this plan's folds or compaction copies made visible
@@ -919,43 +965,30 @@ class DeviceHandle:
         if device_zero_pages:
             executor.zero_cache_pages(device_zero_pages)
         if host_zero_pages:
-            if host_l2 is None or host_l2.host_storage is None:
-                raise RuntimeError(
-                    "Host-primary block zeroing requires a unified HostCacheStorage"
-                )
-            if torch.device(executor.device).type == "cpu":
-                host_l2.host_storage.zero_blocks(host_zero_pages)
-            elif can_use_cute_host_byte_ops(executor.device):
-                # Wait on execution and offload streams only; l2 streams touch
-                # pinned Device-primary Host blocks disjoint from new pages.
-                ranges = host_l2.host_storage.block_byte_ranges(host_zero_pages)
-                if ranges:
-                    executor.default_stream.wait_stream(executor.execution_stream)
-                    offload = arena.offload if isinstance(arena, CacheArena) else None
-                    if offload is not None:
-                        executor.default_stream.wait_stream(offload.write_stream)
-                        executor.default_stream.wait_stream(offload.prefetch_stream)
-                    with executor.device_module.stream(executor.default_stream):
-                        zero_byte_ranges(
-                            host_l2.host_storage.host_buffer,
-                            ranges,
-                            device=executor.device,
+            self._run_host_storage_op(
+                executor,
+                arena,
+                host_l2,
+                op_name="zeroing",
+                gpu_waves=lambda: (
+                    [ranges]
+                    if (
+                        ranges := host_l2.host_storage.block_byte_ranges(
+                            host_zero_pages
                         )
-                    executor.execution_stream.wait_stream(executor.default_stream)
-            else:
-                _drain_gpu_for_cpu_host_ops(
-                    executor,
-                    arena,
-                    host_l2,
-                    reason="drain GPU writers before CPU HostCacheStorage safe-point block zeroing",
-                )
-                host_l2.host_storage.zero_blocks(host_zero_pages)
+                    )
+                    else []
+                ),
+                gpu_apply=lambda buf, ranges: zero_byte_ranges(
+                    buf, ranges, device=executor.device
+                ),
+                cpu_apply=lambda: host_l2.host_storage.zero_blocks(host_zero_pages),
+            )
+        restore_slots = [
+            int(op.request_pool_index) for op in cache_ops if isinstance(op, RestoreOp)
+        ]
         offload_reset_slots = sorted(
-            {
-                int(op.request_pool_index)
-                for op in cache_ops
-                if isinstance(op, RestoreOp) and int(op.request_pool_index) > 0
-            }
+            {int(slot) for slot in (*compacted_slots, *restore_slots) if int(slot) > 0}
         )
         if (
             offload_reset_slots
@@ -1309,8 +1342,8 @@ class DeviceHandle:
         self._executor.device_module.synchronize()
         if self._kv_transfer is not None:
             self._kv_transfer.release_cache_registration()
-        # Preserve Host L2 across KV-only pauses; full sleep with
-        # release_host_cache_on_sleep releases unified_host_storage in release_weights().
+        # Preserve unified L2 across KV-only pauses; full sleep releases it in
+        # release_weights() when release_host_cache_on_sleep is enabled.
         preserve_unified_l2 = (
             host_l2 is not None
             and host_l2.l2_tier_enabled
@@ -1464,7 +1497,8 @@ class DeviceHandle:
             and host_l2.l2_tier_enabled
             and self._unified_host_arena() is not None
         ):
-            # Already zeroed on restore if released; keep live L2 entries otherwise.
+            # Preserve live L2 entries (and pages already zero-restored by
+            # before_kv_resume after a full sleep).
             skip_host.add("unified_host_storage")
         if skip_host:
             self._executor.token_to_kv_pool.clear_kv_buffers(
@@ -2464,11 +2498,13 @@ def _retraction_pool_request(
         if (
             server_args.debug_force_retraction_interval != 0
             or server_args._retraction_snapshot_max_requests_explicit
+            or server_args.async_retract_device_headroom_parents > 0
         ):
             raise ValueError(
                 "This model recipe resolved coupled KV offloading (no independent "
-                "Host groups); --retraction-snapshot-max-requests and "
-                "--debug-force-retraction-interval are unsupported without "
+                "Host groups); --retraction-snapshot-max-requests, "
+                "--debug-force-retraction-interval and "
+                "--async-retract-device-headroom-parents are unsupported without "
                 "independent Host groups."
             )
         return RetractionPoolRequest(
@@ -2522,6 +2558,9 @@ def _retraction_pool_request(
                 model, contract.group_specs, max_context_len
             )
         else:
+            # With L2 off on unified HostPool, every Device-primary group's full
+            # single-request pages must fit in the retraction reserve (CapacityModel
+            # skips primary_tier=Host groups automatically).
             has_device_primary = any(
                 spec.group_id not in independent_ids for spec in contract.group_specs
             )

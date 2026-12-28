@@ -216,6 +216,8 @@ class DFlash(BaseDrafter):
     publishes_verify_rows_in_graph = True
     spec_algorithm = "DFLASH"
     supports_speculative_sampling = True
+    # import_slot_state may zero GPU force_full_width even when slot_state_bytes() == 0.
+    import_uses_kernel: bool | None = True
     _full_verify_qlens: torch.Tensor | None = None
     _adaptive_graph_bs: int | None = None
 

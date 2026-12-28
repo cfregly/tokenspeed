@@ -40,6 +40,19 @@
 
 namespace tokenspeed {
 
+struct BlockPoolTestAccess {
+    static std::size_t ActiveSlotGenerationBuffers(const BlockPool& pool) noexcept {
+        return pool.active_slot_generation_buffers_;
+    }
+    static std::size_t PooledSlotGenerationBuffers(const BlockPool& pool) noexcept {
+        std::size_t total = 0;
+        for (const auto& freelist : pool.free_slot_generation_buffers_) {
+            total += freelist.size();
+        }
+        return total;
+    }
+};
+
 struct CacheCoordinatorTestAccess {
     static CacheStore& Store(CacheCoordinator& coordinator) { return coordinator.store_; }
     static AdmissionResult CommitAdmission(CacheCoordinator& coordinator, AdmissionPlan&& plan,

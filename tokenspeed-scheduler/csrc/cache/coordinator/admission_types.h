@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "cache/coordinator/session_registry.h"
+#include "cache/core/block_placement_demand.h"
 #include "cache/core/cache_block_ref.h"
 #include "cache/core/cache_types.h"
 #include "cache/core/content_hash.h"
@@ -181,10 +182,16 @@ struct AdmissionResult {
 };
 
 // Which physical pools lacked capacity on a failed admission or restore
-// attempt (both false for a non-capacity failure).
+// attempt (both false for a non-capacity failure). On Host shortfalls,
+// `host_demands` carries the failed Host-primary placement demand per group and
+// `host_protected_locations` carries Host-pool locations protected by the
+// blocked admission's matched prefix hits so ordinary Host compaction evaluates
+// the exact post-eviction shortfall and never evicts those hits.
 struct AdmissionShortfall {
     bool device{false};
     bool host{false};
+    std::vector<BlockPlacementDemand> host_demands{};
+    std::vector<CacheBlockLocation> host_protected_locations{};
 
     bool HostOnly() const noexcept { return host && !device; }
     bool operator==(const AdmissionShortfall&) const = default;

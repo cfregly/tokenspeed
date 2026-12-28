@@ -491,6 +491,9 @@ class CachePoolBinding:
             exporters.extend(child.slot_state_exporters())
         return tuple(exporters)
 
+    export_uses_kernel: bool | None = None
+    import_uses_kernel: bool | None = None
+
     def slot_state_bytes(self) -> int:
         return slot_state_image_bytes(self.slot_state_rows(0))
 

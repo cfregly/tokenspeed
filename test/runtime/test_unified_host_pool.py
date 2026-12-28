@@ -30,8 +30,11 @@ import json
 import math
 import mmap
 import os
+import subprocess
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from test.ci_system.ci_register import register_cuda_ci
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -439,6 +442,7 @@ class _FakeLOp:
 
 class _SlotExp:
     token_derived_slot_state = constant_slot_state = ()
+    export_uses_kernel = import_uses_kernel = None
 
     def __init__(self) -> None:
         self.rows = torch.zeros((4, 4), dtype=torch.int32)
@@ -461,6 +465,8 @@ class _SlotExp:
 def _stub_plan(**kw):
     return SimpleNamespace(
         pages_to_copy_arrays=lambda: kw.get("pages_to_copy") or {},
+        host_pages_to_copy_arrays=lambda: kw.get("host_pages_to_copy") or {},
+        host_compacted_request_slots=kw.get("host_compacted_request_slots") or (),
         pages_to_zero=kw.get("pages_to_zero") or {},
         state_folds_arrays=lambda: kw.get("state_folds") or {},
         state_commit_fence=kw.get("state_commit_fence"),
@@ -875,6 +881,10 @@ def test_device_ordering_copy_partition_zero_restore_reset_and_warmup() -> None:
         host_storage=SimpleNamespace(
             host_buffer=torch.full((256,), 7, dtype=torch.uint8),
             copy_blocks=lambda p: trace.append(("copy_blocks", sorted(p))),
+            copy_byte_range_waves=lambda p: (
+                trace.append(("copy_byte_range_waves", sorted(p))),
+                ([[(0, 32, 16)]], False),
+            )[1],
             zero_blocks=lambda i: trace.append(("zero_blocks", sorted(i))),
             block_byte_ranges=lambda i: (
                 trace.append(("block_byte_ranges", sorted(i))),
@@ -941,16 +951,14 @@ def test_device_ordering_copy_partition_zero_restore_reset_and_warmup() -> None:
         "l2.submit_load_backs",
     ]
 
-    # Ordering: Host copies precede write-backs so L2 stores cannot overwrite a copy source.
+    # Ordering: host_copies -> write_backs -> device copies -> fence -> zeroing -> RestoreOp reset.
     trace.clear()
     restore = RestoreOp(
         102, "r", 2, 3, 2, (CacheTransfer(0, 2, 2, "", 0),), (HostTier.SNAPSHOT_POOL,)
     )
     pmix = _stub_plan(
-        pages_to_copy={
-            "kda": np.array([[1, 2]], dtype=np.int32),
-            "full_attention": np.array([[1, 2]], dtype=np.int32),
-        },
+        pages_to_copy={"kda": np.array([[1, 2]], dtype=np.int32)},
+        host_pages_to_copy={"full_attention": np.array([[1, 2]], dtype=np.int32)},
         pages_to_zero={
             "kda": np.array([3], dtype=np.int32),
             "full_attention": np.array([4], dtype=np.int32),
@@ -974,19 +982,53 @@ def test_device_ordering_copy_partition_zero_restore_reset_and_warmup() -> None:
         0
     ].tolist() == [3]
 
-    snap = SnapshotOp(101, "r", 2, 3, 2, (CacheTransfer(0, 1, 1, "", 0),))
+    # Zero-sync Hopper+ HostCompact copy_byte_ranges skips l2 stream waits to preserve async SnapshotOp overlap.
     trace.clear()
-    h.execute(
-        _stub_plan(
-            pages_to_copy={
-                "kda": np.array([[1, 2]], dtype=np.int32),
-                "full_attention": np.array([[1, 2]], dtype=np.int32),
-            },
-            state_commit_fence=77,
-        ),
-        planned=None,
-        cache_ops=(snap,),
+    pcopy = _stub_plan(
+        pages_to_copy={"kda": np.array([[1, 2]], dtype=np.int32)},
+        host_pages_to_copy={"full_attention": np.array([[1, 2]], dtype=np.int32)},
+        state_commit_fence=77,
     )
+    with (
+        _no_host_sync(),
+        patch.object(dev_mod, "can_use_cute_host_byte_ops", return_value=True),
+        patch.object(
+            dev_mod,
+            "copy_byte_ranges",
+            side_effect=lambda b, w, *, device: trace.append(
+                ("copy_byte_ranges", w, device)
+            ),
+        ),
+    ):
+        h.execute(pcopy, planned=None, cache_ops=())
+    assert trace == [
+        ("copy_byte_range_waves", ["full_attention"]),
+        "default_stream.wait_stream(execution_stream)",
+        "default_stream.wait_stream(offload.write_stream)",
+        "default_stream.wait_stream(offload.prefetch_stream)",
+        "with_stream(default_stream)",
+        ("copy_byte_ranges", [(0, 32, 16)], "cuda:0"),
+        "execution_stream.wait_stream(default_stream)",
+        ("copy_cache_pages", ["kda"]),
+        "event.record(execution_stream)",
+        "l2.submit_load_backs",
+    ]
+
+    # host_compacted_request_slots triggers offload.reset_requests even without RestoreOp.
+    resets.clear()
+    trace.clear()
+    pcompact = _stub_plan(host_compacted_request_slots=(4, 0, 2, 4))
+    h_cpu.execute(pcompact, planned=None, cache_ops=())
+    assert [r[0].tolist() for r in resets] == [[2, 4]]
+    assert ("offload.reset_requests", "cpu") in trace
+
+    # Non-Hopper fallback drains GPU before CPU HostCompact copies, still ahead of write-backs.
+    snap = SnapshotOp(
+        101, "r", 2, 3, 2, (CacheTransfer(0, 1, 1, "", 0),), source_pinned=False
+    )
+    trace.clear()
+    with patch.object(dev_mod, "can_use_cute_host_byte_ops", return_value=False):
+        h.execute(pcopy, planned=None, cache_ops=(snap,))
     assert trace == [
         *drain,
         ("copy_blocks", ["full_attention"]),
@@ -997,21 +1039,33 @@ def test_device_ordering_copy_partition_zero_restore_reset_and_warmup() -> None:
         "l2.submit_load_backs",
     ]
 
-    # Platform gating (CPU, Hopper+, ROCm HIP, pre-Hopper).
+    # Registry-backed platform gating (CPU, NVIDIA SM90, AMD CDNA4, NVIDIA SM80).
+    from tokenspeed_kernel.platform import ArchVersion, Platform, PlatformInfo
+
+    def _plat(vendor: str, major: int, minor: int) -> PlatformInfo:
+        return PlatformInfo(
+            vendor=vendor,
+            arch_version=ArchVersion(major, minor),
+            device_name=f"{vendor}-{major}.{minor}",
+            device_count=1,
+            total_memory=1 << 30,
+            memory_bandwidth=1000.0,
+            sm_count=132,
+            max_threads_per_sm=2048,
+            max_shared_memory_per_sm=228 * 1024,
+        )
+
     assert not arena_mod.can_use_cute_host_byte_ops("cpu")
-    for hp_flag, hip, exp in (
-        (True, None, True),
-        (True, "6.3", False),
-        (False, None, False),
-    ):
-        with (
-            patch(
-                "tokenspeed_kernel.platform.current_platform",
-                return_value=SimpleNamespace(is_hopper_plus=hp_flag),
-            ),
-            patch.object(torch.version, "hip", hip),
+    try:
+        for plat, exp in (
+            (_plat("nvidia", 9, 0), True),
+            (_plat("amd", 9, 5), False),
+            (_plat("nvidia", 8, 0), False),
         ):
+            Platform.override(plat)
             assert arena_mod.can_use_cute_host_byte_ops("cuda:0") is exp
+    finally:
+        Platform.reset()
 
     # Pinned non-blocking RestoreOp offload.reset_requests under strict_no_host_sync on CUDA.
     if CUDA_AVAILABLE:
@@ -1098,6 +1152,13 @@ def test_device_ordering_copy_partition_zero_restore_reset_and_warmup() -> None:
                 ("zero_byte_ranges", r, device)
             ),
         ),
+        patch.object(
+            kvcache_ops,
+            "copy_byte_ranges",
+            side_effect=lambda _b, r, *, device: calls.append(
+                ("copy_byte_ranges", r, device)
+            ),
+        ),
         patch.object(me_mod, "expand_block_table_rows", noop),
         patch.object(me_mod, "advance_accepted_frontier", noop),
         patch.object(torch, "tensor", return_value=SimpleNamespace()),
@@ -1111,6 +1172,7 @@ def test_device_ordering_copy_partition_zero_restore_reset_and_warmup() -> None:
     assert calls == [
         ("copy", ["dsa_index"]),
         ("zero", ["dsa_index"]),
+        ("copy_byte_ranges", [(0, 16, 16)], "cuda:0"),
         ("zero_byte_ranges", [(0, 16384)], "cuda:0"),
     ]
 
@@ -1312,6 +1374,7 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
         host_buffer=SimpleNamespace(is_pinned=lambda: True),
         _full_buffer=SimpleNamespace(is_pinned=lambda: True),
         block_byte_ranges=lambda _b: [(64, 64)],
+        copy_byte_range_waves=lambda _p: ([[(64, 128, 64)]], False),
         zero_blocks=lambda b: tr.append(("cpu.zero", list(b))),
         copy_blocks=lambda p: tr.append(("cpu.copy", list(p))),
     )
@@ -1336,6 +1399,11 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
             "zero_byte_ranges",
             side_effect=lambda _b, r, *, device: tr.append(("cute.zero", r, device)),
         ),
+        patch.object(
+            arena_mod,
+            "copy_byte_ranges",
+            side_effect=lambda _b, w, *, device: tr.append(("cute.copy", w, device)),
+        ),
     ):
         ar._zero_unified_host_blocks(st, {"full": np.array([2], dtype=np.int32)})
         assert tr == [
@@ -1345,7 +1413,11 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
         ]
         tr.clear()
         ar._copy_unified_host_blocks(st, {"full": np.array([[1, 2]], dtype=np.int32)})
-        assert tr == [*drains, ("cpu.copy", ["full"])]
+        assert tr == [
+            *[f"cur.wait_stream({s})" for s in streams],
+            ("cute.copy", [(64, 128, 64)], "cuda:0"),
+            *[f"{s}.wait_stream(cur)" for s in streams],
+        ]
     with (
         patch.object(arena_mod, "can_use_cute_host_byte_ops", return_value=False),
         patch.object(torch.cuda, "current_stream", return_value=cur),
@@ -1353,6 +1425,9 @@ def test_arena_cross_stream_sync_numa_ranks_and_int32_clamping() -> None:
         tr.clear()
         ar._zero_unified_host_blocks(st, {"full": np.array([2], dtype=np.int32)})
         assert tr == [*drains, ("cpu.zero", ["full"])]
+        tr.clear()
+        ar._copy_unified_host_blocks(st, {"full": np.array([[1, 2]], dtype=np.int32)})
+        assert tr == [*drains, ("cpu.copy", ["full"])]
     del l2
     gc.collect()
     assert ar._bound_host_cache_executor() is None
@@ -1965,7 +2040,26 @@ def test_unified_snapshots_decode_reserve_and_pure_dma_fencing() -> None:
                     [_FakeLOp(3, [0], [1], [2])], prerequisite_stream=prereq
                 )
                 assert ex._unretired_load_event is None
-        ex._slot_state = SimpleNamespace(export=noop, import_=noop)
+        from tokenspeed.runtime.execution.slot_state import SlotStateLayout
+
+        class _KernelImportExp:
+            token_derived_slot_state = constant_slot_state = ()
+            export_uses_kernel = False
+            import_uses_kernel = True
+
+            def slot_state_bytes(self) -> int:
+                return 0
+
+            def export_slot_state(self, slot, out, stream, *, admission_id) -> None:
+                del slot, out, stream, admission_id
+
+            def import_slot_state(self, slot, src, stream, *, admission_id) -> None:
+                del slot, src, stream, admission_id
+
+        # Zero-byte exporter declaring import_uses_kernel=True (like DFlash)
+        # still records an unretired load event on RestoreOp.
+        ex._slot_state = SlotStateLayout([_KernelImportExp()])
+        ex.blob_bytes = 0
         ex.submit_load_backs(
             [
                 RestoreOp(
@@ -1986,7 +2080,7 @@ def test_unified_snapshots_decode_reserve_and_pure_dma_fencing() -> None:
 
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="requires NVIDIA CUDA")
-@pytest.mark.parametrize("io_backend", ["direct", "kernel"])
+@pytest.mark.parametrize("io_backend", ["direct", "kernel", "hybrid"])
 def test_host_cache_executor_unified_round_trip_and_guards(io_backend) -> None:
     dev = torch.device("cuda:0")
     P, lb, kb = 16, 16 * 64 * 2, 4 * 16 * 64 * 2
@@ -2569,6 +2663,299 @@ def test_explicit_unified_host_storage_and_fail_closed_guards(monkeypatch) -> No
         storage_plan=storage,
     )
     assert probe.unified_host_storage is None
+
+
+def test_host_chunk_boundaries_registered_null_parent_and_uniform_fallback() -> None:
+    """HostCacheStorage.host_chunk_boundaries handles registered chunks, null-parent
+    phase shift, and uniform register_chunk_bytes fallback."""
+    parent = mmap.PAGESIZE
+    lay = _tlayout([("full", [("layer.0.k", 0, parent)])], n=4)
+    specs = (_spec("full", "full_history", 16),)
+    st_null = _mock_st(
+        lay,
+        specs,
+        num_host_lcm_blocks=4,
+        reserve_null_parent=True,
+        block_alignment=1,
+    )
+    full_base = st_null._full_buffer.data_ptr()
+    host_base = st_null.host_buffer.data_ptr()
+    assert host_base - full_base == parent
+
+    # 1) Explicit registration chunks shifted by null parent:
+    #    [full_base, +2*parent), [+2*parent, +3*parent), [+3*parent, +5*parent)
+    #    -> host_buffer-relative interior boundaries at parent and 2*parent.
+    st_null._registered_backing = SimpleNamespace(
+        registration_chunks=(
+            (full_base, 2 * parent),
+            (full_base + 2 * parent, parent),
+            (full_base + 3 * parent, 2 * parent),
+        )
+    )
+    assert st_null.host_chunk_boundaries == (parent, 2 * parent)
+
+    # 2) Uniform fallback when cuda_registration_chunks() is empty:
+    #    register_chunk_bytes = 2*parent starting at full_base gives full
+    #    boundaries at 2*parent, 4*parent -> host-relative parent, 3*parent.
+    st_null._registered_backing = None
+    st_null.register_chunk_bytes = 2 * parent
+    assert st_null.host_chunk_boundaries == (parent, 3 * parent)
+
+    # 3) Without null parent, uniform boundaries align at 2*parent.
+    st_plain = _mock_st(
+        lay,
+        specs,
+        num_host_lcm_blocks=4,
+        reserve_null_parent=False,
+        block_alignment=1,
+    )
+    st_plain._registered_backing = None
+    st_plain.register_chunk_bytes = 2 * parent
+    assert st_plain.host_chunk_boundaries == (2 * parent,)
+
+
+def test_raw_prefix_prepare_load_hybrid_dma_only_vs_mixed(monkeypatch) -> None:
+    """RawPrefix.prepare_load routes pure large-slab hybrid batches to DMA without
+    device-table commit, and mixed batches to hybrid without layer-ready flags."""
+    from tokenspeed_kernel.ops.kvcache import host_transfer as ht_mod
+    from tokenspeed_kernel.ops.kvcache.host_transfer import (
+        HYBRID_DMA_FIELD_BYTES_THRESHOLD,
+        HostTransferWorkspace,
+        build_host_transfer_geometry,
+    )
+
+    from tokenspeed.runtime.cache.l2.prefix import RawPrefix
+
+    large = HYBRID_DMA_FIELD_BYTES_THRESHOLD * 2
+    small = 4096
+    geometry = build_host_transfer_geometry(
+        rows=(
+            (0, 0, 0, large, large, 0, 1, large),
+            (1, 1, 0, small, small, 0, 2, small),
+        ),
+        layer_slices=((0, 1), (1, 1)),
+        group_packing=(1, 2),
+        host_group_packing=(1, 2),
+        host_lcm_block_bytes=large,
+        num_host_lcm_blocks=4,
+        num_device_lcm_blocks=4,
+        num_device_buffers=2,
+    ).bind(torch.device("cpu"), non_blocking=False)
+
+    dev_bufs = (
+        torch.zeros(5 * large, dtype=torch.uint8),
+        torch.zeros(9 * small, dtype=torch.uint8),
+    )
+    host_buf = torch.zeros(4 * large, dtype=torch.uint8)
+    layout = SimpleNamespace(buffers=dev_bufs)
+    storage = SimpleNamespace(host_buffer=host_buf)
+    prefix = RawPrefix(layout, storage, geometry=geometry, backend="hybrid")
+
+    ws = HostTransferWorkspace()
+    ws.bind_addresses = lambda _d, _h: torch.zeros(3, dtype=torch.uint64)
+    lane = SimpleNamespace(workspace=ws)
+    commits: list[int] = []
+    orig_commit = ws.commit_block_transfers
+
+    def _spy_commit(num_blocks, device, *, non_blocking):
+        commits.append(num_blocks)
+        return orig_commit(num_blocks, device, non_blocking=non_blocking)
+
+    monkeypatch.setattr(ws, "commit_block_transfers", _spy_commit)
+    monkeypatch.setattr(ht_mod, "layer_ready_ptx_supported", lambda: True)
+
+    # Pure large-slab batch: DMA only, no kernel, no flags, no device-table commit.
+    dma_load = prefix.prepare_load([(0, 1, 1)], lane, stream=None)
+    assert (dma_load.backend, dma_load.uses_kernel, dma_load.flags) == (
+        "dma",
+        False,
+        None,
+    )
+    assert commits == []
+
+    # Mixed large+small batch: hybrid backend, uses_kernel=True, flags=None, commits tables.
+    mix_load = prefix.prepare_load([(0, 1, 1), (1, 2, 2)], lane, stream=None)
+    assert (mix_load.backend, mix_load.uses_kernel, mix_load.flags) == (
+        "hybrid",
+        True,
+        None,
+    )
+    assert commits == [2]
+
+
+def test_server_args_and_make_config_retraction_and_io_backend_validation() -> None:
+    """Validate headroom, host-affinity, coupled-offload, and kvstore-io-backend checks."""
+    # ServerArgs range and type checks.
+    for bad in (-1, True, 2**31):
+        with pytest.raises(ValueError, match="async-retract-device-headroom-parents"):
+            ServerArgs(model="x", async_retract_device_headroom_parents=bad)
+    for bad in (0, -1, True, 2**31):
+        with pytest.raises(ValueError, match="host-affinity-threshold-pages"):
+            ServerArgs(model="x", host_affinity_threshold_pages=bad)
+
+    # Invalid --kvstore-io-backend rejected by ServerArgs.validate_cache_options.
+    with pytest.raises(ValueError, match="kvstore-io-backend"):
+        ServerArgs(model="x", kvstore_io_backend="invalid")
+    for valid_io in ("direct", "kernel", "hybrid"):
+        assert (
+            ServerArgs(model="x", kvstore_io_backend=valid_io).kvstore_io_backend
+            == valid_io
+        )
+
+    # Coupled offload rejects async_retract_device_headroom_parents > 0 in both
+    # ServerArgs.resolve_retraction_snapshot and device._retraction_pool_request.
+    coupled_cfg = dict(
+        layers=[0],
+        hot_tokens=64,
+        host_gb=1.0,
+        overlap=False,
+        independent_host_groups=False,
+    )
+    with pytest.raises(ValueError, match="async-retract-device-headroom-parents"):
+        ServerArgs(
+            model="x",
+            kv_offload_config=coupled_cfg,
+            async_retract_device_headroom_parents=4,
+        )
+    args_coupled = ServerArgs(model="x", kv_offload_config=coupled_cfg)
+    args_coupled.async_retract_device_headroom_parents = 4
+    contract = SimpleNamespace(
+        group_specs=(_spec("full", "full_history", 16),),
+        prefix_granularity=16,
+        independent_group_ids=frozenset(),
+    )
+    with pytest.raises(ValueError, match="async-retract-device-headroom-parents"):
+        dev_mod._retraction_pool_request(
+            args_coupled,
+            contract,
+            max_context_len=128,
+            max_batch_size=4,
+            max_resident_requests=4,
+            decode_input_tokens=1,
+            overlap_schedule_depth=0,
+            host_group_packing={},
+            has_unified_host_storage=False,
+        )
+
+    # make_config int32 & bool validation.
+    for bad in (-1, True, 2**31):
+        with pytest.raises(ValueError, match="async_retract_device_headroom_parents"):
+            make_config(**_sched_kw(async_retract_device_headroom_parents=bad))
+    for bad in (0, -1, True, 2**31):
+        with pytest.raises(ValueError, match="host_affinity_threshold_pages"):
+            make_config(**_sched_kw(host_affinity_threshold_pages=bad))
+
+
+def _check_hybrid_executor_release_resume() -> None:
+    """Subprocess body for real CUDA VMM release/resume with io_backend='hybrid'."""
+    from tokenspeed_kernel.ops.kvcache.host_transfer import (
+        HYBRID_DMA_FIELD_BYTES_THRESHOLD,
+    )
+
+    dev = torch.device("cuda:0")
+    adapter = TorchMemorySaverAdapter.create(enable=True, device="cuda:0")
+    large = HYBRID_DMA_FIELD_BYTES_THRESHOLD * 2  # 512 KiB -> DMA group
+    small = 4096  # 4 KiB -> Triton hybrid_kernel_device_rows group
+    with adapter.region(tag="kv_cache", enable_cpu_backup=False):
+        dev_large = torch.zeros((4, large), dtype=torch.uint8, device=dev)
+        dev_small = torch.zeros((8, small), dtype=torch.uint8, device=dev)
+    dev_large[1].fill_(0x6B)
+    dev_small[2].fill_(0x9D)
+    lay = _tlayout(
+        [("kda", [("l0.kda", 0, large)]), ("meta", [("l0.meta", 1, small)])],
+        n=3,
+        pack=(1, 2),
+        bufs=(dev_large, dev_small),
+        cons=(("l0.kda", "l0.meta"),),
+    )
+    specs = (_spec("kda", "state"), _spec("meta", "full_history", 16))
+    pool = _stub_pool(lay, specs)
+    pool.arena.memory_saver_adapter = adapter
+    stream = torch.cuda.current_stream(dev)
+    with _cuda_st(lay, specs, device=dev, num_parents=4, chunk_bytes=2 * large) as st:
+        ex = _make_ex(pool, io_backend="hybrid", host_storage=st)
+        try:
+            assert ex._transfer_geometry.hybrid_dma_groups() == frozenset({0})
+            hybrid_rows = ex._transfer_geometry.hybrid_kernel_device_rows
+            assert hybrid_rows is not None
+            hybrid_ptr = hybrid_rows.data_ptr()
+            hybrid_snap = hybrid_rows.view(torch.uint8).cpu()
+            # Keep group 0 (parent 1) and group 1 (parent 2) on distinct Host parents.
+            meta_host_block = st.group_packing[1] + 1
+            with (
+                patch.object(l2_mod.Cache, "WriteBackOp", _FakeWOp),
+                patch.object(l2_mod.Cache, "LoadBackOp", _FakeLOp),
+            ):
+                ex.submit_write_backs(
+                    [_FakeWOp(1, [0, 1], [1, 2], [1, meta_host_block])],
+                    prerequisite_stream=stream,
+                    fence_stream=stream,
+                )
+                torch.cuda.synchronize()
+                assert [int(e.op_id) for e in ex.poll_results()] == [1]
+
+            # Release all memory-saver regions and verify 0 ordinary (0, 0) GPU bytes.
+            ex.write_stream.synchronize()
+            ex.load_stream.synchronize()
+            torch.cuda.synchronize()
+            gc.collect()
+            torch.cuda.empty_cache()
+            adapter.pause()
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            ordinary_bytes = sum(
+                seg["total_size"]
+                for seg in torch.cuda.memory_snapshot()
+                if seg["device"] == torch.cuda.current_device()
+                and tuple(seg["segment_pool_id"]) == (0, 0)
+            )
+            assert ordinary_bytes == 0, ordinary_bytes
+
+            # Resume and verify hybrid_kernel_device_rows address/contents + H2D round-trip.
+            adapter.resume()
+            assert (
+                ex._transfer_geometry.hybrid_kernel_device_rows.data_ptr() == hybrid_ptr
+            )
+            assert torch.equal(
+                ex._transfer_geometry.hybrid_kernel_device_rows.view(torch.uint8).cpu(),
+                hybrid_snap,
+            )
+            dev_large.zero_()
+            dev_small.zero_()
+            with patch.object(l2_mod.Cache, "LoadBackOp", _FakeLOp):
+                ex.submit_load_backs(
+                    [_FakeLOp(2, [0, 1], [1, meta_host_block], [2, 3])],
+                    prerequisite_stream=stream,
+                )
+                torch.cuda.synchronize()
+                assert [int(e.op_id) for e in ex.poll_results()] == [2]
+            assert dev_large[2].eq(0x6B).all() and dev_small[3].eq(0x9D).all()
+        finally:
+            ex.shutdown()
+
+
+@pytest.mark.skipif(
+    not CUDA_AVAILABLE or torch.version.hip is not None,
+    reason="requires native NVIDIA CUDA VMM memory-saver hooks",
+)
+def test_hybrid_executor_release_resume_zero_ordinary_gpu_occupancy() -> None:
+    """Hybrid HostCacheExecutor keeps hybrid_kernel_device_rows inside the
+    memory-saver cache_transfer region (zero ordinary CUDA allocator leak on release).
+    """
+    memory_saver = pytest.importorskip("torch_memory_saver")
+    with memory_saver.configure_subprocess():
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from test.runtime.test_unified_host_pool import "
+                "_check_hybrid_executor_release_resume; "
+                "_check_hybrid_executor_release_resume()",
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=300,
+        )
 
 
 if __name__ == "__main__":

@@ -799,10 +799,12 @@ private:
     // sees this struct -- it receives build.plan and an AdmissionFeedback --
     // so batch and budget accounting stay behind pushOperation.
     struct PlanBuild {
-        PlanBuild(ExecutionPlan& output_plan, PlanOptions plan_options) : plan{output_plan}, options{plan_options} {}
+        PlanBuild(ExecutionPlan& output_plan, PlanOptions plan_options, std::span<Request* const> plan_candidates = {})
+            : plan{output_plan}, options{plan_options}, candidates{plan_candidates} {}
 
         ExecutionPlan& plan;
         PlanOptions options;
+        std::span<Request* const> candidates;
         std::vector<ForwardOperation> operations;
         std::vector<ForwardOperation> remote_decode;
         std::vector<ForwardOperation> remote_prefill;
@@ -922,13 +924,15 @@ private:
     // the request to Restoring. False when it does not fit (feedback says
     // whether capacity was the reason): the readmission waits and is never
     // recorded as the capacity blocker.
+    bool restoreBlockedByProactiveHeadroom(const Request& request, const RetractionImage& image,
+                                           std::span<const GroupDemand> demands) const;
     bool scheduleRestore(AdmissionFeedback& feedback, PlanBuild& build, Request* request);
     // The restore phase of the D and fused grammars: tries the ranked
     // readmissions in order, a bounded number of them, until one restores
     // (one per round). Returns whether new-prompt admission is sealed this
     // round: true once any landed image waited for Device pages, so a
     // newcomer cannot take the pages it is waiting for.
-    bool scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> candidates);
+    bool scheduleReadmission(AdmissionFeedback& feedback, PlanBuild& build);
     bool tryReadmissions(AdmissionFeedback& feedback, PlanBuild& build, std::span<Request* const> ranked);
 
     // The capacity-retraction entry shared by the D and fused grammars:
@@ -956,7 +960,7 @@ private:
     };
     // `ignore_exemption`: the empty-round retraction (docs/design/scheduler.md §2).
     VictimChoice chooseVictim(std::span<Request* const> candidates, bool ignore_exemption,
-                              AdmissionShortfall shortfall) const;
+                              const AdmissionShortfall& shortfall) const;
     // The first half of a retraction: publishes the pages the victim completed
     // since its last admission (see forward.cpp). `live_state` is the
     // victim's liveDeferredStatePages, taken before the publication.
@@ -966,9 +970,13 @@ private:
     std::optional<ImageShortfall> imageShortfall(const Request& request) const;
     // Images the victim and suspends it, or returns the shortfall before
     // anything is acquired or evicted for the image; past the blob-slot check
-    // its completed pages stay published (see forward.cpp).
+    // its completed pages stay published (see forward.cpp). When `source_guard`
+    // is kPinnedUntilAck, the victim's Device source blocks and request-pool
+    // slot stay pinned in TierTransferManager until their store ACKs so the
+    // runtime can execute the D2H copies asynchronously off the forward stream.
     std::optional<ImageShortfall> retractVictim(Request& victim, PlanBuild& build,
-                                                std::vector<WriteBackOperation>& write_back_operations);
+                                                std::vector<WriteBackOperation>& write_back_operations,
+                                                StoreSourceGuard source_guard);
     // The one site of the last-resort policy: a capacity retraction whose
     // victim cannot be imaged aborts that victim instead -- its pages and
     // slot return in this very round and the blocked grant proceeds as after
@@ -984,6 +992,31 @@ private:
     // refused only after its publication is aborted.
     void maybeForceRetraction(PlanBuild& build, std::span<Request* const> candidates,
                               std::vector<WriteBackOperation>& write_back_operations);
+    // Proactive soft-watermark retraction: when
+    // async_retract_device_headroom_parents > 0 and Device reclaimable parents
+    // drop to or below the configured headroom, retracts one victim
+    // asynchronously (`pin_sources = true`) before hard OOM hits. Never aborts
+    // on image-fit shortfall; under overlap=1 holds the chosen victim out for
+    // one round so it quiesces while peers keep decoding uninterrupted.
+    void maybeProactiveAsyncRetract(PlanBuild& build, std::span<Request* const> candidates,
+                                    std::vector<WriteBackOperation>& write_back_operations);
+    // Safe-point Host parent compaction: relocates pinned blocks of
+    // primary_tier == kHost packed groups across quiescent unscheduled
+    // requests to reclaim empty HostPool parents. Ordinary callers use
+    // compactHostParentsForDemand (verifying actual shortfall reduction after
+    // accounting for retraction_parent_reserve and lost holes before
+    // committing); snapshot callers that may spend reserved parents use
+    // compactHostParentsForSnapshot.
+    std::vector<CacheCoordinator::HostCompactionTarget> collectHostCompactionTargets(
+        std::span<Request* const> candidates, const PlanBuild& build, const Request* exclude) const;
+    bool applyHostCompactionResult(PlanBuild& build, const CacheCoordinator::HostCompactionResult& compacted);
+    bool compactHostParentsForDemand(std::span<Request* const> candidates, PlanBuild& build,
+                                     const AdmissionShortfall& shortfall, CacheCoordinator::HostCompactionGoal goal);
+    bool compactHostParentsForSnapshot(std::span<Request* const> candidates, PlanBuild& build,
+                                       std::int32_t parents_needed, const Request* exclude = nullptr);
+    // Whether any block currently held by `request` is a copy destination or
+    // freshly zeroed page of `build.plan` in this round.
+    bool filledByPlan(const PlanBuild& build, const Request& request) const;
 
     // The stall diagnostic (docs/design/scheduler.md §2), called once per
     // NextExecutionPlan. It never changes a plan.
@@ -1116,6 +1149,9 @@ private:
     // retracted.
     std::int64_t plan_calls_{0};
     std::string forced_victim_id_;
+    // Overlap=1 victim armed by maybeProactiveAsyncRetract to sit one round out
+    // until its in-flight forward lands, then retract asynchronously.
+    std::string proactive_victim_id_;
 
     // prefill_decode_interval: reset by a prefill round, counted down by a
     // decode round. Derived from the plans alone, so mirrored ranks agree.

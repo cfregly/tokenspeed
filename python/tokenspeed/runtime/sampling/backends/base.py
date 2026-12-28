@@ -933,6 +933,9 @@ class SamplingBackend(ABC):
         del slot
         return []
 
+    export_uses_kernel: bool | None = None
+    import_uses_kernel: bool | None = None
+
     def slot_state_bytes(self) -> int:
         # A pool-stateful backend images the prepared marker ahead of its
         # payload (``slot_state.py``); a stateless one images nothing.

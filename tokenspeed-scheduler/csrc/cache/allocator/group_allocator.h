@@ -166,56 +166,18 @@ public:
     // without mutating the table; the placed blocks go back then.
     bool Acquire(BlockPool& pool, BlockTable& table, const AcquirePlan& plan, std::int32_t first_placed_slot,
                  std::vector<CacheBlockRef> placed) const {
-        const std::int32_t old_num_blocks = table.NumBlocks();
-        // A dense append's run starts at the table's end; a sparse suffix's
-        // after its head blocks, at the suffix's first slot.
-        const std::int32_t run_start = plan.suffix_start < 0 ? old_num_blocks : plan.suffix_start;
-        const std::int32_t run_offset = plan.suffix_start < 0 ? 0 : plan.head_blocks;
-        _assert(placed.empty() || (first_placed_slot >= run_start && first_placed_slot - run_start + run_offset +
-                                                                             static_cast<std::int64_t>(placed.size()) <=
-                                                                         plan.num_blocks),
-                "placed blocks fill slots of the appended run");
-        const std::int32_t num_others = plan.num_blocks - static_cast<std::int32_t>(placed.size());
-        std::vector<CacheBlockRef> block_refs;
-        if (num_others > 0) {
-            // The placed blocks count toward the request's bucket loads too.
-            std::vector<std::int32_t> loads = BucketLoads(table);
-            for (const CacheBlockRef& block : placed) {
-                if (!loads.empty()) {
-                    ++loads[static_cast<std::size_t>(block->Location().slot_index % shard_count_)];
-                }
-            }
-            block_refs = pool.AcquireBlocks(group_id_, num_others, loads);
-            if (static_cast<std::int32_t>(block_refs.size()) < num_others) {
-                return false;
-            }
+        return acquireImpl<false>(pool, table, plan, first_placed_slot, std::move(placed), /*spare_empty_parents=*/0);
+    }
+
+    // Request-Affinity variant for packed Host-primary groups: routes graduated
+    // requests into dedicated parents when spare empty parents are available.
+    [[gnu::noinline]] bool AcquireWithAffinity(BlockPool& pool, BlockTable& table, const AcquirePlan& plan,
+                                               std::int32_t first_placed_slot, std::vector<CacheBlockRef> placed,
+                                               std::int32_t spare_empty_parents) const {
+        if (pool.Packing(group_id_) <= 1) {
+            return Acquire(pool, table, plan, first_placed_slot, std::move(placed));
         }
-        if (!placed.empty()) {
-            // Slot order: the placed run sits among the other appended slots.
-            const std::ptrdiff_t before = std::ptrdiff_t{first_placed_slot} - run_start + run_offset;
-            block_refs.insert(block_refs.begin() + before, std::make_move_iterator(placed.begin()),
-                              std::make_move_iterator(placed.end()));
-        }
-        if (plan.suffix_start < 0) {
-            // Insert the batch together so allocation failure cannot leave a partial append.
-            table.appendAll(group_id_, std::move(block_refs));
-        } else {
-            _assert(table.NumBlocks() <= plan.suffix_start, "sparse suffix overlaps the existing block table");
-            _assert(plan.suffix_start + plan.num_blocks - plan.head_blocks <= plan.table_blocks_after,
-                    "sparse suffix exceeds the planned table size");
-            table.resize(static_cast<std::size_t>(plan.table_blocks_after));
-            if (old_num_blocks == 0) {
-                table.reclaimed_prefix_blocks_ = plan.suffix_start;
-            }
-            for (std::size_t i = 0; i < block_refs.size(); ++i) {
-                const auto slot = i < static_cast<std::size_t>(plan.head_blocks)
-                                      ? static_cast<std::size_t>(old_num_blocks) + i
-                                      : static_cast<std::size_t>(plan.suffix_start) + i - plan.head_blocks;
-                table.assign(group_id_, slot, std::move(block_refs[i]));
-            }
-        }
-        table.available_tokens_ = plan.available_tokens_after;
-        return true;
+        return acquireImpl<true>(pool, table, plan, first_placed_slot, std::move(placed), spare_empty_parents);
     }
 
     // The bucket a block's bytes belong to under page-cyclic sharding: the
@@ -492,6 +454,75 @@ private:
             _assert(page_ids[slot] == expected, "a table's page id went stale");
         }
 #endif
+    }
+
+    template <bool WithAffinity>
+    bool acquireImpl(BlockPool& pool, BlockTable& table, const AcquirePlan& plan, std::int32_t first_placed_slot,
+                     std::vector<CacheBlockRef> placed, [[maybe_unused]] std::int32_t spare_empty_parents) const {
+        const std::int32_t old_num_blocks = table.NumBlocks();
+        // A dense append's run starts at the table's end; a sparse suffix's
+        // after its head blocks, at the suffix's first slot.
+        const std::int32_t run_start = plan.suffix_start < 0 ? old_num_blocks : plan.suffix_start;
+        const std::int32_t run_offset = plan.suffix_start < 0 ? 0 : plan.head_blocks;
+        _assert(placed.empty() || (first_placed_slot >= run_start && first_placed_slot - run_start + run_offset +
+                                                                             static_cast<std::int64_t>(placed.size()) <=
+                                                                         plan.num_blocks),
+                "placed blocks fill slots of the appended run");
+        const std::int32_t num_others = plan.num_blocks - static_cast<std::int32_t>(placed.size());
+        std::vector<CacheBlockRef> block_refs;
+        if (num_others > 0) {
+            // The placed blocks count toward the request's bucket loads too.
+            std::vector<std::int32_t> loads = BucketLoads(table);
+            for (const CacheBlockRef& block : placed) {
+                if (!loads.empty()) {
+                    ++loads[static_cast<std::size_t>(block->Location().slot_index % shard_count_)];
+                }
+            }
+            if constexpr (WithAffinity) {
+                BlockPool::AffinityHint next_preferred_parent = table.PreferredParent();
+                const std::int32_t threshold = pool.AffinityThresholdPages();
+                const bool open_dedicated = (std::int64_t{old_num_blocks} + plan.num_blocks >= threshold) ||
+                                            (next_preferred_parent.parent_id > 0);
+                block_refs =
+                    pool.AcquireBlocksWithAffinity(group_id_, num_others, loads, next_preferred_parent, open_dedicated,
+                                                   /*allow_reserved_parents=*/false, spare_empty_parents);
+                if (static_cast<std::int32_t>(block_refs.size()) < num_others) {
+                    return false;
+                }
+                table.SetPreferredParent(next_preferred_parent);
+            } else {
+                block_refs = pool.AcquireBlocks(group_id_, num_others, loads);
+                if (static_cast<std::int32_t>(block_refs.size()) < num_others) {
+                    return false;
+                }
+            }
+        }
+        if (!placed.empty()) {
+            // Slot order: the placed run sits among the other appended slots.
+            const std::ptrdiff_t before = std::ptrdiff_t{first_placed_slot} - run_start + run_offset;
+            block_refs.insert(block_refs.begin() + before, std::make_move_iterator(placed.begin()),
+                              std::make_move_iterator(placed.end()));
+        }
+        if (plan.suffix_start < 0) {
+            // Insert the batch together so allocation failure cannot leave a partial append.
+            table.appendAll(group_id_, std::move(block_refs));
+        } else {
+            _assert(table.NumBlocks() <= plan.suffix_start, "sparse suffix overlaps the existing block table");
+            _assert(plan.suffix_start + plan.num_blocks - plan.head_blocks <= plan.table_blocks_after,
+                    "sparse suffix exceeds the planned table size");
+            table.resize(static_cast<std::size_t>(plan.table_blocks_after));
+            if (old_num_blocks == 0) {
+                table.reclaimed_prefix_blocks_ = plan.suffix_start;
+            }
+            for (std::size_t i = 0; i < block_refs.size(); ++i) {
+                const auto slot = i < static_cast<std::size_t>(plan.head_blocks)
+                                      ? static_cast<std::size_t>(old_num_blocks) + i
+                                      : static_cast<std::size_t>(plan.suffix_start) + i - plan.head_blocks;
+                table.assign(group_id_, slot, std::move(block_refs[i]));
+            }
+        }
+        table.available_tokens_ = plan.available_tokens_after;
+        return true;
     }
 
     bool acquireStateSlot(BlockPool& pool, BlockTable& table, std::size_t slot) const {

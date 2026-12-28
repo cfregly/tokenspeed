@@ -96,6 +96,7 @@ def _snapshot_batch(**overrides):
         group_ids=[[0, 1], []],
         src_pages=[[3, 1], []],
         dst_pages=[[7, 2], []],
+        source_pinned=[False, False],
     )
     fields.update(overrides)
     return _SnapshotBatch(**fields)
@@ -144,6 +145,7 @@ def test_plan_adapter_passes_l2_batches_and_expands_snapshot_batches(wire):
             CacheTransfer(1, 1, 2, "", 0),
         ),
         admission_id=1,
+        source_pinned=False,
     )
     # A victim whose every page went to L2 images its slot state alone.
     assert ops[2] == SnapshotOp(
@@ -153,6 +155,7 @@ def test_plan_adapter_passes_l2_batches_and_expands_snapshot_batches(wire):
         snapshot_slot=1,
         transfers=(),
         admission_id=2,
+        source_pinned=False,
     )
     assert ops[4] == RestoreOp(
         op_id=6,

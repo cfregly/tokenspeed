@@ -1245,3 +1245,90 @@ def test_deepseek_v41_slot_tables_slot_state_is_complete_and_invalidates_on_impo
     st2 = backend.prepare_incremental_decode_tables(op2, [77])
     assert st2[R1].slot_table[3, :3].tolist() == [10, 99, 12]
     assert st2[R2].slot_table[3, :2].tolist() == [20, 88]
+
+
+def test_slot_state_layout_kernel_usage_classification(monkeypatch):
+    """SlotStateLayout classifies kernel vs Copy Engine DMA accurately for all owners."""
+    from tokenspeed.runtime.execution.drafter.base import BaseDrafter
+    from tokenspeed.runtime.execution.drafter.dflash import DFlash
+
+    # 1) Contiguous RuntimeStates needs no kernel on import or export.
+    states = _runtime_states(draft_probs=True, trees=False, history=False)
+    states_layout = SlotStateLayout([states])
+    assert states_layout.uses_kernel_import is False
+    assert states_layout.uses_kernel_export is False
+
+    # 2) GdnPendingState runs torch._assert_async on GPU -> kernel on both paths.
+    gdn_layout = SlotStateLayout([_gdn_pending()])
+    assert gdn_layout.uses_kernel_import is True
+    assert gdn_layout.uses_kernel_export is True
+
+    # 3) DFlash has 0 slot_state_bytes() yet import_slot_state may zero a GPU
+    #    force_full_width tensor -> uses_kernel_import must stay True even at 0 bytes.
+    dflash = DFlash.__new__(DFlash)
+    assert dflash.slot_state_bytes() == 0
+    dflash_layout = SlotStateLayout([dflash])
+    assert dflash_layout.nbytes == 0
+    assert dflash_layout.uses_kernel_import is True
+    assert dflash_layout.uses_kernel_export is False
+    domino = _dflash2_domino_drafter(monkeypatch)
+    assert SlotStateLayout([domino]).uses_kernel_import is True
+
+    # 4) Non-contiguous non-CPU row triggers direct_copy_kernel_cuda -> True,
+    #    while contiguous CUDA rows stay pure Copy Engine DMA -> False.
+    class _RowDrafter(BaseDrafter):
+        token_derived_slot_state: tuple[str, ...] = ()
+        constant_slot_state: tuple[str, ...] = ()
+
+        def __init__(self, tensor: torch.Tensor) -> None:
+            self._rows = tensor
+
+        def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
+            return [self._rows[slot]]
+
+        def run(self, *args, **kwargs):
+            raise NotImplementedError
+
+    if torch.cuda.is_available():
+        contig = torch.zeros((4, 8), dtype=torch.float32, device="cuda")
+        non_contig = torch.zeros(
+            (4, 8, 4), dtype=torch.float32, device="cuda"
+        ).transpose(1, 2)
+        assert not non_contig[0].is_contiguous()
+        c_layout = SlotStateLayout([_RowDrafter(contig)])
+        assert c_layout.uses_kernel_import is False
+        assert c_layout.uses_kernel_export is False
+        nc_layout = SlotStateLayout([_RowDrafter(non_contig)])
+        assert nc_layout.uses_kernel_import is True
+        assert nc_layout.uses_kernel_export is True
+
+
+def test_dspark_export_slot_state_fresh_admission_packs_on_cpu_without_gpu_kernel(
+    monkeypatch,
+) -> None:
+    """Adaptive DSpark fresh-admission export fills +inf on CPU without touching
+    the transfer stream or mutating the slot's existing confidence row."""
+    drafter = _v41_confidence_drafter(monkeypatch)
+    assert drafter.confidence_scores is not None
+    width = drafter.confidence_scores.shape[1]
+    row_values = torch.arange(1, width + 1, dtype=torch.float32)
+    drafter.confidence_scores[1].copy_(row_values)
+    drafter._confidence_admission_ids[1] = 20
+
+    layout = SlotStateLayout([drafter])
+    assert layout.uses_kernel_export is False
+
+    # Passing a sentinel stream verifies fresh-admission export never enters
+    # device_module.stream(stream) (which would fail on a non-stream object).
+    fresh_img = torch.zeros(layout.nbytes, dtype=torch.uint8)
+    drafter.export_slot_state(1, fresh_img, object(), admission_id=99)
+    decoded_fresh = fresh_img[: drafter.confidence_scores[1].nbytes].view(torch.float32)
+    assert torch.isposinf(decoded_fresh).all()
+    assert torch.equal(drafter.confidence_scores[1], row_values)
+
+    matched_img = torch.zeros(layout.nbytes, dtype=torch.uint8)
+    drafter.export_slot_state(1, matched_img, None, admission_id=20)
+    decoded_matched = matched_img[: drafter.confidence_scores[1].nbytes].view(
+        torch.float32
+    )
+    assert torch.equal(decoded_matched, row_values)

@@ -33,7 +33,11 @@ from typing import Any
 import numpy as np
 import torch
 from tokenspeed_kernel import host_memory
-from tokenspeed_kernel.ops.kvcache import zero_byte_ranges, zero_page_groups
+from tokenspeed_kernel.ops.kvcache import (
+    copy_byte_ranges,
+    zero_byte_ranges,
+    zero_page_groups,
+)
 from tokenspeed_kernel.ops.kvcache.triton import copy_page_fields
 
 from tokenspeed.runtime.cache.host_allocation import (
@@ -76,15 +80,10 @@ _HOST_RDMA_MAX_CHUNK_BYTES = 4 << 30
 
 
 def can_use_cute_host_byte_ops(device: str | torch.device) -> bool:
-    """Return whether CuTeDSL GPU-driven host byte range kernels are supported."""
-    if torch.device(device).type != "cuda" or torch.version.hip is not None:
-        return False
-    try:
-        from tokenspeed_kernel.platform import current_platform
+    """Return whether registered GPU host byte-range kernels support ``device``."""
+    from tokenspeed_kernel.ops.kvcache import supports_host_byte_ops
 
-        return bool(current_platform().is_hopper_plus)
-    except Exception:
-        return False
+    return supports_host_byte_ops(device)
 
 
 def _host_rdma_registration_chunks(
@@ -1192,6 +1191,11 @@ class CacheArena:
                     if stream is not None:
                         stream.synchronize()
 
+    def _can_use_cute_unified_host(self, storage) -> bool:
+        return (
+            can_use_cute_host_byte_ops(self.device) and storage.host_buffer.is_pinned()
+        )
+
     def _zero_unified_host_blocks(
         self, storage, host_primary_blocks: Mapping[str, np.ndarray]
     ) -> None:
@@ -1215,10 +1219,7 @@ class CacheArena:
             if live.size > 0:
                 live_blocks[group_id] = live
 
-        use_cute = (
-            can_use_cute_host_byte_ops(self.device) and storage.host_buffer.is_pinned()
-        )
-        if use_cute:
+        if self._can_use_cute_unified_host(storage):
             live_ranges = storage.block_byte_ranges(live_blocks) if live_blocks else []
             if live_ranges or null_ranges:
                 with self._order_cute_unified_host_op():
@@ -1247,6 +1248,16 @@ class CacheArena:
         """Copy Host-primary block pairs inside ``unified_host_storage``."""
         has_null = any((pairs == 0).any() for pairs in host_primary_pairs.values())
         if not has_null:
+            if self._can_use_cute_unified_host(storage):
+                waves, has_cycle = storage.copy_byte_range_waves(host_primary_pairs)
+                if not has_cycle:
+                    if waves:
+                        with self._order_cute_unified_host_op():
+                            for wave in waves:
+                                copy_byte_ranges(
+                                    storage.host_buffer, wave, device=self.device
+                                )
+                    return
             self._drain_for_cpu_host_ops(
                 "drain GPU writers before copying host-primary KV blocks on CPU"
             )

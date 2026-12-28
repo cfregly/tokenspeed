@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
@@ -165,10 +164,25 @@ class _Pool:
 class _SlotState:
     """A slot-state owner that records the executor's calls."""
 
-    def __init__(self, nbytes=32):
+    token_derived_slot_state: tuple[str, ...] = ()
+    constant_slot_state: tuple[str, ...] = ()
+
+    def __init__(
+        self,
+        nbytes: int = 32,
+        *,
+        export_uses_kernel: bool | None = False,
+        import_uses_kernel: bool | None = False,
+    ):
         self.nbytes = nbytes
+        self.export_uses_kernel = export_uses_kernel
+        self.import_uses_kernel = import_uses_kernel
         self.exports: list = []
         self.imports: list = []
+
+    def slot_state_rows(self, slot):
+        del slot
+        return ()
 
     def slot_state_bytes(self):
         return self.nbytes
@@ -178,6 +192,13 @@ class _SlotState:
 
     def import_slot_state(self, slot, src, stream, *, admission_id):
         self.imports.append((slot, src, stream, admission_id))
+
+
+class _FakeGeometry(str):
+    """Named geometry stand-in implementing ``batch_uses_kernel_transfer``."""
+
+    def batch_uses_kernel_transfer(self, transfers, *, backend: str) -> bool:
+        return bool(transfers) and backend != "dma"
 
 
 class _WriteBackOp:
@@ -212,7 +233,7 @@ def _transfer(group, source, destination, key=""):
     )
 
 
-def _snapshot_op(op_id, slot, transfers, *, pool_index=1):
+def _snapshot_op(op_id, slot, transfers, *, pool_index=1, source_pinned=False):
     return SnapshotOp(
         op_id=op_id,
         request_id=f"r{op_id}",
@@ -220,6 +241,7 @@ def _snapshot_op(op_id, slot, transfers, *, pool_index=1):
         snapshot_slot=slot,
         transfers=tuple(transfers),
         admission_id=op_id,
+        source_pinned=source_pinned,
     )
 
 
@@ -258,6 +280,7 @@ def _build(
     snapshot_host_gb=3 / 1000,  # 3 pool LCM blocks of 1 MB
     max_retracted=4,
     slot_state=None,
+    io_backend="direct",
 ):
     """A two-tier executor over fakes: mocked storage, geometry, streams, lanes.
 
@@ -268,7 +291,14 @@ def _build(
         slot_state = _SlotState()
     write_stream = Mock(name="write_stream")
     load_stream = Mock(name="load_stream")
-    lane_names = ("ordered", "pinned", "snapshot", "restore_l2", "restore_pool")
+    lane_names = (
+        "ordered",
+        "pinned",
+        "snapshot",
+        "pinned_snapshot",
+        "restore_l2",
+        "restore_pool",
+    )
     if l2_tier:
         lane_names += ("load",)
     lanes = {name: Mock(name=f"{name}_lane") for name in lane_names}
@@ -298,7 +328,9 @@ def _build(
         ]
     )
     geometries = iter(
-        ["l2-geometry", "pool-geometry"] if l2_tier else ["pool-geometry"]
+        [_FakeGeometry("l2-geometry"), _FakeGeometry("pool-geometry")]
+        if l2_tier
+        else [_FakeGeometry("pool-geometry")]
     )
     tracker = Mock()
     tracker.event_sets = [object()]
@@ -332,6 +364,7 @@ def _build(
             executor_module, "HostTransferLane", side_effect=list(lanes.values())
         ),
         patch.object(executor_module, "LayerwiseLoadTracker", return_value=tracker),
+        patch.object(HostCacheExecutor, "_warmup_restore_transfers"),
     ):
         executor = HostCacheExecutor(
             _Pool(layout, shard_counts),
@@ -351,7 +384,7 @@ def _build(
                 else NO_POOL
             ),
             slot_state_exporters=(slot_state,) if slot_state is not None else None,
-            io_backend="direct",
+            io_backend=io_backend,
             huffman_config=None,
             attn_tp_rank=0,
             kvp_rank=rank,
@@ -1132,6 +1165,11 @@ def test_completion_queue_releases_in_order_and_drops_on_reset():
 class _CudaSlotState:
     """A two-row owner whose slot state lives on the device."""
 
+    token_derived_slot_state: tuple[str, ...] = ()
+    constant_slot_state: tuple[str, ...] = ()
+    export_uses_kernel: bool | None = None
+    import_uses_kernel: bool | None = None
+
     def __init__(self, rows: int, width: int):
         self.table = torch.zeros((rows, width), dtype=torch.int32, device="cuda")
         self.flag = torch.zeros(rows, dtype=torch.bool, device="cuda")
@@ -1373,3 +1411,95 @@ def test_multi_op_l2_writeback_and_loadback_preserve_owned_rows():
         ):
             executor.submit_load_backs([lb_op], prerequisite_stream="s")
         assert loaded == [([201, 202], [(0, 1, 2), (0, 2, 3), (1, 2, 2)])]
+
+
+@pytest.mark.parametrize(
+    "io_backend,export_uses_kernel,expect_unretired",
+    [
+        ("kernel", False, True),
+        ("direct", False, False),
+        ("direct", True, True),
+    ],
+)
+def test_source_pinned_snapshot_op_routes_to_pinned_lane_and_tracks_kernel_fencing(
+    io_backend, export_uses_kernel, expect_unretired
+):
+    """Pinned SnapshotOp uses the pinned lane, skips fence_stream, and records
+    _unretired_write_event (including tail event on export error) iff kernels run."""
+    layout = _layout(8, [("full", 4)])
+    slot_state = _SlotState(export_uses_kernel=export_uses_kernel)
+    executor, _, lanes = _build(
+        layout=layout,
+        shard_counts=[1],
+        slot_state=slot_state,
+        io_backend=io_backend,
+    )
+    pinned_op = _snapshot_op(
+        51, 1, [_transfer(0, 2, 3)], pool_index=2, source_pinned=True
+    )
+    fence_stream = Mock(name="fence_stream")
+    events: list[Mock] = []
+
+    def _new_event():
+        ev = Mock(name=f"event_{len(events)}")
+        ev.query.return_value = True
+        events.append(ev)
+        return ev
+
+    with patch.object(executor_module.device_module, "Event", side_effect=_new_event):
+        executor.submit_write_backs(
+            [pinned_op], prerequisite_stream="exec_stream", fence_stream=fence_stream
+        )
+    lanes["snapshot"].start_d2h.assert_not_called()
+    lanes["pinned_snapshot"].start_d2h.assert_called_once()
+    assert lanes["pinned_snapshot"].start_d2h.call_args.args[0] == [(0, 2, 3)]
+    fence_stream.wait_event.assert_not_called()
+    assert (executor._unretired_write_event is not None) is expect_unretired
+    assert [op_id for kind, op_id in _acks(executor.poll_results())] == [51]
+
+    # Exception during slot-state export records a tail event iff kernels may run.
+    executor._unretired_write_event = None
+    failing = _snapshot_op(
+        52, 1, [_transfer(0, 2, 3)], pool_index=2, source_pinned=True
+    )
+    with (
+        patch.object(
+            slot_state, "export_slot_state", side_effect=RuntimeError("export boom")
+        ),
+        patch.object(executor_module.device_module, "Event", side_effect=_new_event),
+    ):
+        with pytest.raises(RuntimeError, match="export boom"):
+            executor.submit_write_backs(
+                [failing], prerequisite_stream="exec_stream", fence_stream=fence_stream
+            )
+    fence_stream.wait_event.assert_not_called()
+    assert (executor._unretired_write_event is not None) is expect_unretired
+    if expect_unretired:
+        executor._unretired_write_event.record.assert_called_once_with(
+            executor.write_stream
+        )
+
+
+def test_snapshot_ops_from_wire_propagates_source_pinned_and_rejects_ragged():
+    from tokenspeed.runtime.engine.scheduler_utils import snapshot_ops_from_wire
+
+    wire = SimpleNamespace(
+        op_ids=[10, 11],
+        request_ids=["a", "b"],
+        request_pool_indices=[1, 2],
+        snapshot_slots=[0, 1],
+        group_ids=[[0], []],
+        src_pages=[[2], []],
+        dst_pages=[[4], []],
+        source_pinned=[True, False],
+    )
+    ops = snapshot_ops_from_wire(
+        wire, request_admission={"a": 100, "b": 200}.__getitem__
+    )
+    assert [(op.op_id, op.source_pinned) for op in ops] == [(10, True), (11, False)]
+
+    ragged = SimpleNamespace(**{**vars(wire), "source_pinned": [True]})
+    with pytest.raises(ValueError, match="ragged"):
+        snapshot_ops_from_wire(
+            ragged, request_admission={"a": 100, "b": 200}.__getitem__
+        )

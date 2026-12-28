@@ -630,6 +630,8 @@ class BaseDrafter:
     # ------------------------------------------------------------------
     # Slot-state image (SlotStateExporter)
     # ------------------------------------------------------------------
+    export_uses_kernel: bool | None = None
+    import_uses_kernel: bool | None = None
 
     def slot_state_rows(self, slot: int) -> list[torch.Tensor]:
         """The drafter-owned per-slot rows a retraction snapshot images.

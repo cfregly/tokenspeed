@@ -62,7 +62,7 @@ bool LoneRequestRecovery::QuiescentForFirstChunk() const {
 
 AdmissionOutcome LoneRequestRecovery::record(ExecutionPlan& plan, AdmissionOutcome outcome) {
     if (const auto* admission = std::get_if<AdmissionResult>(&outcome)) {
-        RecordAdmittedPages(plan, cache_group_ids_, *admission);
+        RecordAdmittedPages(plan, cache_group_ids_, coordinator_.Store(), *admission);
     }
     return outcome;
 }
@@ -89,7 +89,7 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::compactAndRetry(
         return std::nullopt;
     }
     acted_in_plan_ = true;
-    RecordAdmittedPages(plan, cache_group_ids_, *compacted);
+    RecordAdmittedPages(plan, cache_group_ids_, coordinator_.Store(), *compacted);
     if (config_.peer_config) {
         for (std::size_t i = 0; i < compacted->pages_to_copy.size(); ++i) {
             if (coordinator_.Store().IsHostPrimary(i)) {
@@ -127,7 +127,7 @@ std::optional<AdmissionOutcome> LoneRequestRecovery::AdmitFirstChunk(ExecutionPl
     AdmissionOutcome outcome = admit_alone(PrefixProbe{prefix});
     // A Submitted request holds no pages, so nothing of its own is in flight;
     // what may scatter is the hit pages, which move with their entries.
-    // Compaction only packs shared GPU parents and cannot relieve a Host-only
+    // Compaction only packs Device parents and cannot relieve a HostPool-only
     // shortfall.
     if (const auto* shortfall = std::get_if<AdmissionShortfall>(&outcome);
         shortfall && QuiescentForFirstChunk() && !shortfall->HostOnly()) {

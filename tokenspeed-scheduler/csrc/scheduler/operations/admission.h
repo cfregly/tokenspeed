@@ -40,8 +40,42 @@ namespace tokenspeed {
 // from a block an earlier copy of the plan fills reading that copy's source.
 // Asserts that each copy destination is written once and never zeroed in the
 // plan. cache_group_ids names the plan's groups in coordinator order.
-void RecordAdmittedPages(ExecutionPlan& plan, std::span<const std::string> cache_group_ids,
+void RecordAdmittedPages(ExecutionPlan& plan, std::span<const std::string> cache_group_ids, const CacheStore& store,
                          const AdmissionResult& result);
+
+// Records HostCompact block relocations into `plan.host_pages_to_copy`,
+// collapsing multi-hop moves onto their original source and erasing superseded
+// intermediate hops whose slots were just vacated. Returns the total number of
+// copy pairs appended.
+std::size_t RecordHostCompactionCopies(
+    ExecutionPlan& plan, std::span<const std::string> cache_group_ids, const BlockPool& host_pool,
+    std::span<const std::vector<std::pair<std::int32_t, std::int32_t>>> host_pages_to_copy);
+
+// True when `page` resolves to an occupied HostPool slot currently bound to
+// `group_id` (and matching `expected_generation` when supplied).
+bool IsHostBlockLive(const BlockPool& host_pool, std::uint32_t group_id, std::int32_t page,
+                     std::optional<std::uint64_t> expected_generation);
+
+// Orders Host-primary copy pairs into anti-dependency wave order so every copy
+// whose destination is not read as a source by any remaining copy runs first.
+// Ensures both sequential memcpy and wave-parallel HostCacheStorage::copy_blocks
+// read every source before any copy overwrites it.
+void OrderHostPagesToCopy(std::vector<std::pair<std::int32_t, std::int32_t>>& copies);
+
+// Drops any ExecutionPlan::host_pages_to_copy (and Host-primary pages_to_zero)
+// entry whose destination slot is no longer occupied in HostPool for that group
+// or whose occupied allocation generation changed due to same-round
+// deduplication/eviction/release and immediate slot reuse.
+void PruneDeadHostCopiesImpl(ExecutionPlan& plan, std::span<const std::string> cache_group_ids,
+                             const CacheStore& store);
+
+inline void PruneDeadHostCopies(ExecutionPlan& plan, std::span<const std::string> cache_group_ids,
+                                const CacheStore& store) {
+    if (!store.HasHostPrimaryGroups()) [[likely]] {
+        return;
+    }
+    PruneDeadHostCopiesImpl(plan, cache_group_ids, store);
+}
 
 // The copy-in blocks a step's admission deals with: every one the request
 // holds (held: for a step that reserves for a copy-in point or publishes the

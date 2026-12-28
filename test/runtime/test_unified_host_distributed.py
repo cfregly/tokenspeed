@@ -158,6 +158,7 @@ class _ArenaPoolView:
 
 class _TensorSlotExporter:
     token_derived_slot_state = constant_slot_state = ()
+    export_uses_kernel = import_uses_kernel = None
 
     def __init__(self, rows: torch.Tensor) -> None:
         self.rows = rows
@@ -398,20 +399,25 @@ def test_unified_retract_restore_e2e_zero_ulp_parity() -> None:
         ntok = 9000
         for _ in range(25):
             plan = sched.next_execution_plan()
+            host_copies = {
+                gid: pairs
+                for gid, pairs in plan.host_pages_to_copy_arrays().items()
+                if len(pairs)
+            }
+            if host_copies:
+                stream.synchronize()
+                st.copy_blocks(host_copies)
             for gid, pairs in plan.pages_to_copy_arrays().items():
                 if not len(pairs):
                     continue
-                if gid == "full_attention":
-                    stream.synchronize()
-                    st.copy_blocks({"full_attention": pairs})
-                else:
-                    for s, d in pairs:
-                        if gid == "kda_state":
-                            kda_d[int(d)].copy_(kda_d[int(s)])
-                        elif gid == "draft_swa":
-                            swa_d[int(d) * 64 : (int(d) + 1) * 64].copy_(
-                                swa_d[int(s) * 64 : (int(s) + 1) * 64]
-                            )
+                assert gid != "full_attention"
+                for s, d in pairs:
+                    if gid == "kda_state":
+                        kda_d[int(d)].copy_(kda_d[int(s)])
+                    elif gid == "draft_swa":
+                        swa_d[int(d) * 64 : (int(d) + 1) * 64].copy_(
+                            swa_d[int(s) * 64 : (int(s) + 1) * 64]
+                        )
 
             ops = []
             for op in plan.cache:
@@ -438,7 +444,7 @@ def test_unified_retract_restore_e2e_zero_ulp_parity() -> None:
                         transfers=rows,
                     )
                     ops.append(
-                        SnapshotOp(**cm)
+                        SnapshotOp(source_pinned=bool(op.source_pinned[i]), **cm)
                         if is_s
                         else RestoreOp(
                             source_tier=tuple(

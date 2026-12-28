@@ -1012,6 +1012,34 @@ std::int32_t CacheCoordinator::NumAvailableLcmBlocks() const {
     return available;
 }
 
+bool CacheCoordinator::HasDeviceReclaimableParentsAbove(std::int64_t threshold) const {
+    const BlockPool& pool = store_.DevicePool();
+    std::int64_t reclaimable = pool.NumEmptyLcmBlocks();
+    if (reclaimable > threshold) {
+        return true;
+    }
+    const std::span<const std::int32_t> candidates = store_.ActiveParentGauge().InactiveBoundParents();
+    if (reclaimable + static_cast<std::int64_t>(candidates.size()) <= threshold) {
+        return false;
+    }
+    std::int64_t remaining = static_cast<std::int64_t>(candidates.size());
+    for (const std::int32_t parent_id : candidates) {
+        --remaining;
+        const std::optional<std::uint32_t> group_id = pool.BoundGroup(parent_id);
+        _assert(group_id.has_value(), "inactive bound candidate must be bound to a group");
+        if (group_id &&
+            store_.Groups()[*group_id].Index().ParentIsFullyEvictable(pool, parent_id, pool.Packing(*group_id))) {
+            if (++reclaimable > threshold) {
+                return true;
+            }
+        }
+        if (reclaimable + remaining <= threshold) {
+            return false;
+        }
+    }
+    return false;
+}
+
 std::int32_t CacheCoordinator::NumAvailableHostLcmBlocks() const {
     const BlockPool* pool = store_.HostPool();
     if (pool == nullptr) {
@@ -2094,6 +2122,637 @@ bool CacheCoordinator::UnifiedHostImageFits(std::span<const std::uint32_t> l2_gr
         ++extra[l2_group_ids[i]].blocks_by_bucket[static_cast<std::size_t>(l2_buckets[i])];
     }
     return planSnapshotPool(tables, num_tokens, host_served_slots, extra).has_value();
+}
+
+namespace {
+
+struct CompactionTableSlotRef {
+    std::size_t target_idx{0};
+    std::int32_t slot{0};
+};
+
+struct CompactionCopyInSlotRef {
+    std::size_t target_idx{0};
+    std::size_t copy_in_idx{0};
+};
+
+struct CompactionBlockOwners {
+    CacheBlockRef sample_ref;
+    std::vector<CompactionTableSlotRef> table_slots;
+    std::vector<CompactionCopyInSlotRef> copy_in_slots;
+};
+
+using CompactionOwnerMap = std::unordered_map<CacheBlockLocation, CompactionBlockOwners, CacheBlockLocationHash>;
+
+struct CompactionParentSummary {
+    std::int32_t parent_id{0};
+    std::int32_t pinned_count{0};
+    bool movable{true};
+    std::vector<CacheBlockLocation> movable_locations;
+    std::vector<CacheBlockLocation> unpinned_locations;
+    std::vector<std::vector<CacheBlockLocation>> free_by_bucket;
+    std::vector<std::vector<CacheBlockLocation>> evictable_by_bucket;
+};
+
+CompactionOwnerMap collectQuiescentOwners(const BlockPool& host_pool,
+                                          std::span<const CacheCoordinator::HostCompactionTarget> quiescent_targets,
+                                          std::size_t group_index) {
+    CompactionOwnerMap owners_by_loc;
+    const auto record_owner = [&](const CacheBlockRef& block) -> CompactionBlockOwners* {
+        if (!block || !block.IsOwnedBy(host_pool)) {
+            return nullptr;
+        }
+        auto& owners = owners_by_loc[block->Location()];
+        if (!owners.sample_ref) {
+            owners.sample_ref = block;
+        }
+        return &owners;
+    };
+    for (std::size_t t = 0; t < quiescent_targets.size(); ++t) {
+        const CacheCoordinator::HostCompactionTarget& target = quiescent_targets[t];
+        if (group_index < target.tables.size()) {
+            const std::span<const CacheBlockRef> blocks = target.tables[group_index].Blocks();
+            const std::int32_t num_blocks = target.tables[group_index].NumBlocks();
+            for (std::int32_t slot = 0; slot < num_blocks; ++slot) {
+                if (auto* owners = record_owner(blocks[static_cast<std::size_t>(slot)])) {
+                    owners->table_slots.push_back(CompactionTableSlotRef{.target_idx = t, .slot = slot});
+                }
+            }
+        }
+        if (group_index < target.copy_in_blocks.size()) {
+            const auto& copy_ins = target.copy_in_blocks[group_index];
+            for (std::size_t ci = 0; ci < copy_ins.size(); ++ci) {
+                if (auto* owners = record_owner(copy_ins[ci])) {
+                    owners->copy_in_slots.push_back(CompactionCopyInSlotRef{.target_idx = t, .copy_in_idx = ci});
+                }
+            }
+        }
+    }
+    return owners_by_loc;
+}
+
+struct GroupCompactionScan {
+    std::vector<CompactionParentSummary> parents;
+    std::vector<std::int64_t> avail_holes_by_bucket;
+    std::int32_t wholly_evictable_parents{0};
+};
+
+GroupCompactionScan scanGroupParents(
+    const BlockPool& host_pool, const PrefixCacheIndex& index, std::uint32_t group_id, std::int32_t packing,
+    std::int32_t shard_count, const CompactionOwnerMap& owners_by_loc,
+    const std::unordered_set<CacheBlockLocation, CacheBlockLocationHash>* protected_locs = nullptr) {
+    GroupCompactionScan scan{
+        .parents = {},
+        .avail_holes_by_bucket = std::vector<std::int64_t>(static_cast<std::size_t>(shard_count), 0),
+        .wholly_evictable_parents = 0,
+    };
+    scan.parents.reserve(static_cast<std::size_t>(host_pool.NumLcmBlocks()));
+    for (std::int32_t i = 0; i < host_pool.NumLcmBlocks(); ++i) {
+        const std::int32_t parent_id = i + 1;
+        if (host_pool.BoundGroup(parent_id) != group_id) {
+            continue;
+        }
+        CompactionParentSummary summary{
+            .parent_id = parent_id,
+            .free_by_bucket = std::vector<std::vector<CacheBlockLocation>>(static_cast<std::size_t>(shard_count)),
+            .evictable_by_bucket = std::vector<std::vector<CacheBlockLocation>>(static_cast<std::size_t>(shard_count)),
+        };
+        for (std::int32_t slot = 0; slot < packing; ++slot) {
+            const CacheBlockLocation loc{.lcm_block_id = parent_id, .slot_index = slot};
+            const auto bucket = static_cast<std::size_t>(slot % shard_count);
+            if (!host_pool.IsOccupied(loc)) {
+                summary.free_by_bucket[bucket].push_back(loc);
+                continue;
+            }
+            const auto it = owners_by_loc.find(loc);
+            if (it == owners_by_loc.end()) {
+                const bool is_protected = protected_locs != nullptr && protected_locs->contains(loc);
+                if (!is_protected && index.LocationIsEvictable(host_pool, loc)) {
+                    summary.unpinned_locations.push_back(loc);
+                    summary.evictable_by_bucket[bucket].push_back(loc);
+                } else {
+                    // Externally pinned (non-quiescent request, Retracted image,
+                    // transfer) or protected for the blocked admission's prefix hits.
+                    summary.movable = false;
+                    ++summary.pinned_count;
+                }
+                continue;
+            }
+            const bool indexed = index.Contains(host_pool, loc);
+            const std::size_t known_refs =
+                it->second.table_slots.size() + it->second.copy_in_slots.size() + (indexed ? 1U : 0U);
+            const std::size_t live_refs = static_cast<std::size_t>(it->second.sample_ref.use_count() - 1U);
+            ++summary.pinned_count;
+            if (known_refs != live_refs) {
+                summary.movable = false;
+            } else {
+                summary.movable_locations.push_back(loc);
+            }
+        }
+        // Wholly unpinned parents are already counted as evictable by
+        // AdmissionPlanner and planSnapshotPool; skip them so compaction only
+        // succeeds by consolidating pinned blocks and never evicts reusable
+        // prefixes without creating net new capacity.
+        if (summary.pinned_count == 0) {
+            ++scan.wholly_evictable_parents;
+            continue;
+        }
+        for (std::size_t b = 0; b < static_cast<std::size_t>(shard_count); ++b) {
+            scan.avail_holes_by_bucket[b] +=
+                static_cast<std::int64_t>(summary.free_by_bucket[b].size() + summary.evictable_by_bucket[b].size());
+        }
+        scan.parents.push_back(std::move(summary));
+    }
+    // Sort densest first (immovable parents first so they are always kept).
+    std::ranges::sort(scan.parents, [](const CompactionParentSummary& a, const CompactionParentSummary& b) {
+        if (a.movable != b.movable) return !a.movable;
+        if (a.pinned_count != b.pinned_count) return a.pinned_count > b.pinned_count;
+        return a.parent_id < b.parent_id;
+    });
+    return scan;
+}
+
+struct PlannedHostMove {
+    CacheBlockLocation src;
+    CacheBlockLocation dst;
+    std::size_t dst_parent_idx{0};
+    bool dst_is_evictable{false};
+};
+
+struct PlannedHostVacate {
+    std::size_t victim_idx{0};
+    std::vector<PlannedHostMove> moves;
+};
+
+struct GroupCompactionPlan {
+    std::size_t group_index{0};
+    CompactionOwnerMap owners_by_loc;
+    std::vector<CompactionParentSummary> parents;
+    std::vector<PlannedHostVacate> vacates;
+};
+
+// Plans up to `max_vacates` disjoint parent vacates for one group without
+// mutating HostPool or PrefixCacheIndex.
+void planGroupVacates(GroupCompactionPlan& plan, std::int32_t packing, std::int32_t shard_count,
+                      std::int32_t max_vacates) {
+    if (max_vacates <= 0 || packing <= 1 || plan.owners_by_loc.empty() || plan.parents.size() < 2) {
+        return;
+    }
+    // Collect available destinations (free holes + evictable slots) by bucket
+    // across eligible kept parents [0, parents.size() - 1) in densest-first
+    // order, skipping impossible victims before planning moves.
+    struct DestSlot {
+        CacheBlockLocation loc;
+        std::size_t parent_idx{0};
+    };
+    const auto num_buckets = static_cast<std::size_t>(shard_count);
+    std::vector<std::vector<DestSlot>> free_dests(num_buckets);
+    std::vector<std::vector<DestSlot>> evict_dests(num_buckets);
+    std::size_t total_remaining_dests = 0;
+    for (std::size_t k = 0; k + 1 < plan.parents.size(); ++k) {
+        for (std::size_t b = 0; b < num_buckets; ++b) {
+            for (const CacheBlockLocation loc : plan.parents[k].free_by_bucket[b]) {
+                free_dests[b].push_back(DestSlot{.loc = loc, .parent_idx = k});
+            }
+            for (const CacheBlockLocation loc : plan.parents[k].evictable_by_bucket[b]) {
+                evict_dests[b].push_back(DestSlot{.loc = loc, .parent_idx = k});
+            }
+            total_remaining_dests +=
+                plan.parents[k].free_by_bucket[b].size() + plan.parents[k].evictable_by_bucket[b].size();
+        }
+    }
+    if (total_remaining_dests == 0) {
+        return;
+    }
+
+    std::vector<std::size_t> free_head(num_buckets, 0);
+    std::vector<std::size_t> evict_head(num_buckets, 0);
+    std::vector<std::size_t> victim_need(num_buckets, 0);
+    // Track parents that received moved blocks so src_parents and dst_parents
+    // remain strictly disjoint (zero copy cycles, single-pass CPU memcpy).
+    std::unordered_set<std::int32_t> destination_parents;
+    for (std::size_t v = plan.parents.size() - 1;
+         v >= 1 && static_cast<std::int32_t>(plan.vacates.size()) < max_vacates && total_remaining_dests > 0; --v) {
+        for (std::size_t b = 0; b < num_buckets; ++b) {
+            while (free_dests[b].size() > free_head[b] && free_dests[b].back().parent_idx >= v) {
+                free_dests[b].pop_back();
+                --total_remaining_dests;
+            }
+            while (evict_dests[b].size() > evict_head[b] && evict_dests[b].back().parent_idx >= v) {
+                evict_dests[b].pop_back();
+                --total_remaining_dests;
+            }
+        }
+        if (total_remaining_dests == 0) {
+            break;
+        }
+        const CompactionParentSummary& victim = plan.parents[v];
+        if (!victim.movable || victim.movable_locations.empty() || destination_parents.contains(victim.parent_id) ||
+            victim.movable_locations.size() > total_remaining_dests) {
+            continue;
+        }
+        std::ranges::fill(victim_need, 0);
+        for (const CacheBlockLocation src : victim.movable_locations) {
+            ++victim_need[static_cast<std::size_t>(src.slot_index % shard_count)];
+        }
+        bool can_vacate = true;
+        for (std::size_t b = 0; b < num_buckets; ++b) {
+            const std::size_t available =
+                (free_dests[b].size() - free_head[b]) + (evict_dests[b].size() - evict_head[b]);
+            if (victim_need[b] > available) {
+                can_vacate = false;
+                break;
+            }
+        }
+        if (!can_vacate) {
+            continue;
+        }
+        PlannedHostVacate vacate{.victim_idx = v, .moves = {}};
+        vacate.moves.reserve(victim.movable_locations.size());
+        for (const CacheBlockLocation src : victim.movable_locations) {
+            const auto b = static_cast<std::size_t>(src.slot_index % shard_count);
+            if (free_head[b] < free_dests[b].size()) {
+                const DestSlot& dst = free_dests[b][free_head[b]++];
+                vacate.moves.push_back(PlannedHostMove{
+                    .src = src, .dst = dst.loc, .dst_parent_idx = dst.parent_idx, .dst_is_evictable = false});
+                destination_parents.insert(plan.parents[dst.parent_idx].parent_id);
+            } else {
+                const DestSlot& dst = evict_dests[b][evict_head[b]++];
+                vacate.moves.push_back(PlannedHostMove{
+                    .src = src, .dst = dst.loc, .dst_parent_idx = dst.parent_idx, .dst_is_evictable = true});
+                destination_parents.insert(plan.parents[dst.parent_idx].parent_id);
+            }
+            --total_remaining_dests;
+        }
+        plan.vacates.push_back(std::move(vacate));
+    }
+}
+
+std::int32_t commitGroupVacates(BlockPool& host_pool, CacheEvictor& evictor, const GroupAllocator& allocator,
+                                PrefixCacheIndex& index, GroupCompactionPlan& plan,
+                                std::span<const CacheCoordinator::HostCompactionTarget> quiescent_targets,
+                                std::vector<std::pair<std::int32_t, std::int32_t>>& group_copies,
+                                std::unordered_set<std::int32_t>& affected_request_slots) {
+    const std::size_t group_index = plan.group_index;
+    const auto group_id = static_cast<std::uint32_t>(group_index);
+    std::int32_t parents_freed = 0;
+    for (const PlannedHostVacate& vacate : plan.vacates) {
+        const CompactionParentSummary& victim = plan.parents[vacate.victim_idx];
+        // Commit moves: evict unpinned entries on victim parent and on chosen destinations.
+        for (const CacheBlockLocation loc : victim.unpinned_locations) {
+            if (index.Contains(host_pool, loc)) {
+                evictor.EvictHostCachedBlock(group_id, loc, &CacheEvictor::HostEvictionStats::lru);
+            }
+        }
+        for (const PlannedHostMove& move : vacate.moves) {
+            if (move.dst_is_evictable && host_pool.IsOccupied(move.dst) && index.Contains(host_pool, move.dst)) {
+                FatalCheck(evictor.EvictHostCachedBlock(group_id, move.dst, &CacheEvictor::HostEvictionStats::lru),
+                           "HostCompact destination became pinned");
+            }
+            FatalCheck(!host_pool.IsOccupied(move.dst), "HostCompact destination is still occupied");
+            auto owners_it = plan.owners_by_loc.find(move.src);
+            FatalCheck(owners_it != plan.owners_by_loc.end(), "HostCompact movable block missing owners");
+            const bool indexed = index.Contains(host_pool, move.src);
+            const bool copy_in_only =
+                owners_it->second.table_slots.empty() && !indexed && !owners_it->second.copy_in_slots.empty();
+            CacheBlockRef fresh = host_pool.AcquireBlockAt(group_id, move.dst);
+            FatalCheck(static_cast<bool>(fresh), "HostCompact destination acquisition failed");
+            _assert(allocator.BucketOf(fresh->Location()) == allocator.BucketOf(move.src),
+                    "HostCompact must preserve block bucket");
+            // Unused copy-in reservations rebind in the same bucket without
+            // queuing a Host byte copy; live blocks also record copies, rebind
+            // table slots, and relocate any prefix index entry.
+            for (const CompactionCopyInSlotRef& ci_ref : owners_it->second.copy_in_slots) {
+                const CacheCoordinator::HostCompactionTarget& target = quiescent_targets[ci_ref.target_idx];
+                target.copy_in_blocks[group_index][ci_ref.copy_in_idx] = fresh;
+                if (!copy_in_only && target.request_pool_index > 0) {
+                    affected_request_slots.insert(target.request_pool_index);
+                }
+            }
+            if (!copy_in_only) {
+                const std::int32_t src_id = host_pool.ResolveCacheBlockId(group_id, move.src);
+                const std::int32_t dst_id = host_pool.ResolveCacheBlockId(group_id, move.dst);
+                group_copies.emplace_back(src_id, dst_id);
+                for (const CompactionTableSlotRef& slot_ref : owners_it->second.table_slots) {
+                    const CacheCoordinator::HostCompactionTarget& target = quiescent_targets[slot_ref.target_idx];
+                    allocator.SwapInBlock(target.tables[group_index], slot_ref.slot, fresh);
+                    if (target.request_pool_index > 0) {
+                        affected_request_slots.insert(target.request_pool_index);
+                    }
+                }
+                if (indexed) {
+                    index.Relocate(host_pool, move.src, fresh);
+                }
+            }
+            // Release our local sample_ref to src so the victim parent can empty.
+            plan.owners_by_loc.erase(owners_it);
+        }
+        // Update or clear any stale affinity hint pointing at the vacated parent.
+        for (const CacheCoordinator::HostCompactionTarget& target : quiescent_targets) {
+            if (group_index < target.tables.size() &&
+                target.tables[group_index].PreferredParentId() == victim.parent_id) {
+                target.tables[group_index].SetPreferredParent(
+                    host_pool.LatestDedicatedAffinity(target.tables[group_index].Blocks()));
+            }
+        }
+        FatalCheck(!host_pool.BoundGroup(victim.parent_id).has_value(),
+                   "HostCompact vacated parent still has live references");
+        ++parents_freed;
+    }
+    return parents_freed;
+}
+
+std::int64_t groupParentsNeeded(const BlockPlacementDemand& demand, std::span<const std::int64_t> avail_holes,
+                                std::int32_t packing, std::vector<std::int64_t>& scratch) {
+    if (demand.TotalBlocks() == 0) {
+        return 0;
+    }
+    scratch.resize(std::max(scratch.size(), avail_holes.size()));
+    const std::span<std::int64_t> pair_scratch = demand.same_bucket_pairs == 0
+                                                     ? std::span<std::int64_t>{}
+                                                     : std::span<std::int64_t>(scratch).first(avail_holes.size());
+    return ParentsNeededForBucketsAndPairs(demand, avail_holes, packing, pair_scratch);
+}
+
+struct HostShortfallEstimate {
+    std::int64_t shortfall{0};
+    // Minimum donor vacates (preserving every group's own parent demand) that
+    // bring the ordinary shortfall to zero, including refilling any reserve deficit.
+    std::int64_t vacates_to_zero{0};
+};
+
+HostShortfallEstimate evaluateHostShortfall(const CacheStore& store, const BlockPool& host_pool,
+                                            std::span<const BlockPlacementDemand> host_demands,
+                                            std::int64_t raw_empty_parents,
+                                            std::span<const std::vector<std::int64_t>> avail_holes_by_group,
+                                            std::span<const std::int32_t> wholly_evictable_by_group) {
+    const std::int64_t reserve = host_pool.RetractionParentReserve();
+    std::vector<std::int64_t> scratch;
+    std::int64_t total_wholly_evictable = 0;
+    std::int64_t parents_needed_evict_all = 0;
+    bool any_demanded_packed_wholly_evictable = false;
+    for (std::size_t g = 0; g < store.Groups().size(); ++g) {
+        total_wholly_evictable += wholly_evictable_by_group[g];
+        if (!store.IsHostPrimary(g)) {
+            continue;
+        }
+        const std::int32_t packing = host_pool.Packing(static_cast<std::uint32_t>(g));
+        parents_needed_evict_all += groupParentsNeeded(host_demands[g], avail_holes_by_group[g], packing, scratch);
+        if (packing > 1 && host_demands[g].TotalBlocks() > 0 && wholly_evictable_by_group[g] > 0) {
+            any_demanded_packed_wholly_evictable = true;
+        }
+    }
+    const auto estimate_for = [reserve](std::int64_t needed, std::int64_t empty) -> HostShortfallEstimate {
+        if (needed == 0) {
+            return {};
+        }
+        const std::int64_t effective_empty = std::max<std::int64_t>(0, empty - reserve);
+        const std::int64_t shortfall = std::max<std::int64_t>(0, needed - effective_empty);
+        const std::int64_t vacates = shortfall == 0 ? 0 : std::max<std::int64_t>(0, needed + reserve - empty);
+        return {.shortfall = shortfall, .vacates_to_zero = vacates};
+    };
+    HostShortfallEstimate best = estimate_for(parents_needed_evict_all, raw_empty_parents + total_wholly_evictable);
+    if (best.shortfall == 0 || reserve == 0 || !any_demanded_packed_wholly_evictable) {
+        return best;
+    }
+    // Under a depleted reserve, keeping wholly-evictable parents of demanded
+    // packed groups at 1 resident block avoids losing their holes to the
+    // reserve (mirroring AdmissionPlanner::planHostEviction's deferred pass).
+    std::int64_t kept_empty = raw_empty_parents;
+    std::int64_t parents_needed_keep = 0;
+    std::vector<std::int64_t> adjusted_holes;
+    for (std::size_t g = 0; g < store.Groups().size(); ++g) {
+        const std::int32_t w = wholly_evictable_by_group[g];
+        if (!store.IsHostPrimary(g)) {
+            kept_empty += w;
+            continue;
+        }
+        const std::int32_t packing = host_pool.Packing(static_cast<std::uint32_t>(g));
+        if (packing <= 1 || host_demands[g].TotalBlocks() == 0 || w == 0) {
+            kept_empty += w;
+            parents_needed_keep += groupParentsNeeded(host_demands[g], avail_holes_by_group[g], packing, scratch);
+            continue;
+        }
+        adjusted_holes = avail_holes_by_group[g];
+        const auto num_buckets = static_cast<std::int64_t>(adjusted_holes.size());
+        const std::int64_t per_bucket = packing / num_buckets;
+        if (num_buckets == 1) {
+            adjusted_holes[0] += std::int64_t{w} * (packing - 1);
+        } else {
+            for (std::int64_t& h : adjusted_holes) {
+                h += std::int64_t{w} * per_bucket;
+            }
+            for (std::int32_t p = 0; p < w; ++p) {
+                const std::size_t slack_bucket = NextPairBucket(host_demands[g].blocks_by_bucket, adjusted_holes);
+                --adjusted_holes[slack_bucket];
+            }
+        }
+        parents_needed_keep += groupParentsNeeded(host_demands[g], adjusted_holes, packing, scratch);
+    }
+    const HostShortfallEstimate kept = estimate_for(parents_needed_keep, kept_empty);
+    return {.shortfall = std::min(best.shortfall, kept.shortfall),
+            .vacates_to_zero = std::min(best.vacates_to_zero, kept.vacates_to_zero)};
+}
+
+// Maximum parents `group` can vacate without increasing its own parent demand
+// for `demand`: any vacate that increases group demand by 1 can never reduce
+// net shortfall (it adds +1 needed while adding at most +1 usable empty parent).
+std::int32_t maxDonorVacatesForGroup(const BlockPlacementDemand& demand, std::span<const std::int64_t> avail_holes,
+                                     std::int32_t packing, std::int32_t max_possible) {
+    if (max_possible <= 0) {
+        return 0;
+    }
+    if (demand.TotalBlocks() == 0) {
+        return max_possible;
+    }
+    std::vector<std::int64_t> scratch;
+    const std::int64_t base_needed = groupParentsNeeded(demand, avail_holes, packing, scratch);
+    std::vector<std::int64_t> remaining(avail_holes.begin(), avail_holes.end());
+    const std::int64_t per_bucket = packing / static_cast<std::int64_t>(remaining.size());
+    std::int32_t donor_limit = 0;
+    while (donor_limit < max_possible) {
+        bool enough_holes = true;
+        for (std::int64_t& h : remaining) {
+            if (h < per_bucket) {
+                enough_holes = false;
+                break;
+            }
+            h -= per_bucket;
+        }
+        if (!enough_holes || groupParentsNeeded(demand, remaining, packing, scratch) > base_needed) {
+            break;
+        }
+        ++donor_limit;
+    }
+    return donor_limit;
+}
+
+}  // namespace
+
+CacheCoordinator::HostCompactionResult CacheCoordinator::CompactHostParents(
+    std::span<const HostCompactionTarget> quiescent_targets, std::int32_t parents_needed) {
+    HostCompactionResult result;
+    result.host_pages_to_copy.resize(store_.Groups().size());
+    if (parents_needed <= 0 || quiescent_targets.empty() || store_.HostPool() == nullptr ||
+        !store_.HasHostPrimaryGroups()) {
+        return result;
+    }
+    BlockPool& host_pool = *store_.HostPool();
+    std::unordered_set<std::int32_t> affected_request_slots;
+    for (std::size_t g = 0; g < store_.Groups().size() && result.parents_freed < parents_needed; ++g) {
+        if (!store_.IsHostPrimary(g)) {
+            continue;
+        }
+        const auto gid = static_cast<std::uint32_t>(g);
+        const std::int32_t packing = host_pool.Packing(gid);
+        if (packing <= 1) {
+            continue;
+        }
+        CompactionOwnerMap owners = collectQuiescentOwners(host_pool, quiescent_targets, g);
+        if (owners.empty()) {
+            continue;
+        }
+        const std::int32_t shard_count = store_.Groups()[g].Allocator().ShardCount();
+        GroupCompactionScan scan =
+            scanGroupParents(host_pool, store_.Groups()[g].Index(), gid, packing, shard_count, owners);
+        GroupCompactionPlan plan{
+            .group_index = g,
+            .owners_by_loc = std::move(owners),
+            .parents = std::move(scan.parents),
+            .vacates = {},
+        };
+        planGroupVacates(plan, packing, shard_count, parents_needed - result.parents_freed);
+        if (!plan.vacates.empty()) {
+            result.parents_freed +=
+                commitGroupVacates(host_pool, evictor_, store_.Groups()[g].Allocator(), store_.Groups()[g].Index(),
+                                   plan, quiescent_targets, result.host_pages_to_copy[g], affected_request_slots);
+        }
+    }
+    result.compacted_request_slots.assign(affected_request_slots.begin(), affected_request_slots.end());
+    std::ranges::sort(result.compacted_request_slots);
+    return result;
+}
+
+CacheCoordinator::HostCompactionResult CacheCoordinator::CompactHostParentsForDemand(
+    std::span<const HostCompactionTarget> quiescent_targets, std::span<const BlockPlacementDemand> host_demands,
+    std::span<const CacheBlockLocation> protected_locations, HostCompactionGoal goal) {
+    HostCompactionResult result;
+    result.host_pages_to_copy.resize(store_.Groups().size());
+    if (quiescent_targets.empty() || store_.HostPool() == nullptr || !store_.HasHostPrimaryGroups() ||
+        host_demands.size() != store_.Groups().size()) {
+        return result;
+    }
+    BlockPool& host_pool = *store_.HostPool();
+    std::unordered_set<CacheBlockLocation, CacheBlockLocationHash> protected_locs;
+    std::unordered_set<std::int32_t> protected_parents;
+    if (!protected_locations.empty()) {
+        protected_locs.reserve(protected_locations.size());
+        protected_parents.reserve(protected_locations.size());
+        for (const CacheBlockLocation loc : protected_locations) {
+            protected_locs.insert(loc);
+            protected_parents.insert(loc.lcm_block_id);
+        }
+    }
+    const auto* const protected_locs_ptr = protected_locs.empty() ? nullptr : &protected_locs;
+    const auto* const protected_parents_ptr = protected_parents.empty() ? nullptr : &protected_parents;
+
+    const std::size_t num_groups = store_.Groups().size();
+    std::vector<std::vector<std::int64_t>> avail_holes(num_groups);
+    std::vector<std::int32_t> wholly_evictable(num_groups, 0);
+    std::vector<GroupCompactionPlan> plans;
+    plans.reserve(num_groups);
+
+    for (std::size_t g = 0; g < num_groups; ++g) {
+        const auto gid = static_cast<std::uint32_t>(g);
+        const PrefixCacheIndex& index = store_.Groups()[g].Index();
+        if (!store_.IsHostPrimary(g)) {
+            wholly_evictable[g] = index.CountFullyEvictableParents(host_pool, protected_parents_ptr);
+            continue;
+        }
+        const std::int32_t packing = host_pool.Packing(gid);
+        const std::int32_t shard_count = store_.Groups()[g].Allocator().ShardCount();
+        if (packing <= 1) {
+            avail_holes[g].assign(static_cast<std::size_t>(shard_count), 0);
+            wholly_evictable[g] = index.CountFullyEvictableParents(host_pool, protected_parents_ptr);
+            continue;
+        }
+        CompactionOwnerMap owners = collectQuiescentOwners(host_pool, quiescent_targets, g);
+        GroupCompactionScan scan =
+            scanGroupParents(host_pool, index, gid, packing, shard_count, owners, protected_locs_ptr);
+        avail_holes[g] = std::move(scan.avail_holes_by_bucket);
+        wholly_evictable[g] = scan.wholly_evictable_parents;
+        if (!owners.empty() && scan.parents.size() >= 2) {
+            plans.push_back(GroupCompactionPlan{
+                .group_index = g,
+                .owners_by_loc = std::move(owners),
+                .parents = std::move(scan.parents),
+                .vacates = {},
+            });
+        }
+    }
+    if (plans.empty()) {
+        return result;
+    }
+
+    const std::int64_t raw_empty_before = host_pool.NumEmptyLcmBlocks();
+    const HostShortfallEstimate before =
+        evaluateHostShortfall(store_, host_pool, host_demands, raw_empty_before, avail_holes, wholly_evictable);
+    if (before.shortfall == 0 || before.vacates_to_zero == 0) {
+        return result;
+    }
+
+    const std::int32_t target_vacates = CheckedInt32(before.vacates_to_zero);
+    std::int32_t planned_freed = 0;
+    for (GroupCompactionPlan& plan : plans) {
+        if (planned_freed >= target_vacates) {
+            break;
+        }
+        const std::size_t g = plan.group_index;
+        const auto gid = static_cast<std::uint32_t>(g);
+        const std::int32_t packing = host_pool.Packing(gid);
+        const std::int32_t shard_count = store_.Groups()[g].Allocator().ShardCount();
+        const std::int32_t donor_limit =
+            maxDonorVacatesForGroup(host_demands[g], avail_holes[g], packing, target_vacates - planned_freed);
+        if (donor_limit <= 0) {
+            continue;
+        }
+        planGroupVacates(plan, packing, shard_count, donor_limit);
+        const auto freed_here = static_cast<std::int32_t>(plan.vacates.size());
+        if (freed_here == 0) {
+            continue;
+        }
+        const std::int64_t per_bucket = packing / static_cast<std::int64_t>(shard_count);
+        for (std::int64_t& h : avail_holes[g]) {
+            _assert(h >= std::int64_t{freed_here} * per_bucket, "planned HostCompact vacates exceeded bound holes");
+            h -= std::int64_t{freed_here} * per_bucket;
+        }
+        planned_freed += freed_here;
+    }
+
+    if (planned_freed == 0) {
+        return result;
+    }
+    const HostShortfallEstimate after = evaluateHostShortfall(
+        store_, host_pool, host_demands, raw_empty_before + planned_freed, avail_holes, wholly_evictable);
+    const bool worthwhile =
+        goal == HostCompactionGoal::kEliminateShortfall ? after.shortfall == 0 : after.shortfall < before.shortfall;
+    if (!worthwhile) {
+        return result;
+    }
+
+    std::unordered_set<std::int32_t> affected_request_slots;
+    for (GroupCompactionPlan& plan : plans) {
+        if (plan.vacates.empty()) {
+            continue;
+        }
+        const std::size_t g = plan.group_index;
+        result.parents_freed +=
+            commitGroupVacates(host_pool, evictor_, store_.Groups()[g].Allocator(), store_.Groups()[g].Index(), plan,
+                               quiescent_targets, result.host_pages_to_copy[g], affected_request_slots);
+    }
+    result.compacted_request_slots.assign(affected_request_slots.begin(), affected_request_slots.end());
+    std::ranges::sort(result.compacted_request_slots);
+    return result;
 }
 
 std::vector<std::vector<ImageSlot>> CacheCoordinator::PublishedDataSlotsAfter(std::span<const BlockTable> tables,

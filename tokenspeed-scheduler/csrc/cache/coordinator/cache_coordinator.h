@@ -347,6 +347,37 @@ public:
         std::span<const BlockTable> tables, std::int32_t num_tokens,
         std::span<const std::vector<ImageSlot>> already_host_cached_slots, std::span<const std::uint32_t> l2_group_ids,
         std::span<const std::int32_t> l2_buckets, std::span<const ImageSlot> l2_slots);
+
+    // Safe-point Host parent compaction: relocates pinned blocks of
+    // primary_tier == kHost packed groups from sparse parents into denser
+    // parents so whole empty parents return to HostPool's free FIFO.
+    struct HostCompactionTarget {
+        std::int32_t request_pool_index{-1};
+        std::span<BlockTable> tables;
+        std::span<std::vector<CacheBlockRef>> copy_in_blocks;
+    };
+    struct HostCompactionResult {
+        std::int32_t parents_freed{0};
+        std::vector<std::vector<std::pair<std::int32_t, std::int32_t>>> host_pages_to_copy;
+        std::vector<std::int32_t> compacted_request_slots;
+    };
+    enum class HostCompactionGoal : std::uint8_t {
+        kReduceShortfall,
+        kEliminateShortfall,
+    };
+    HostCompactionResult CompactHostParents(std::span<const HostCompactionTarget> quiescent_targets,
+                                            std::int32_t parents_needed);
+    // Ordinary Host compaction for callers that cannot spend reserved parents:
+    // plans moves across Host-primary groups without mutating HostPool, checks
+    // whether the planned vacates meet `goal` against `host_demands` after
+    // accounting for retraction_parent_reserve, lost bound holes, evictable
+    // Host entries, and `protected_locations` (the blocked admission's
+    // protected Host prefix hits, which cannot be evicted or counted as
+    // evictable), and commits only if worthwhile.
+    HostCompactionResult CompactHostParentsForDemand(std::span<const HostCompactionTarget> quiescent_targets,
+                                                     std::span<const BlockPlacementDemand> host_demands,
+                                                     std::span<const CacheBlockLocation> protected_locations,
+                                                     HostCompactionGoal goal);
     // Slots covering [0, num_tokens) of a table and the capacity left inside
     // the last of them.
     struct DataSpan {
@@ -431,6 +462,10 @@ public:
     // gauge. Per-step accounting composes NumEmptyLcmBlocks and
     // NumActiveLcmBlocks instead.
     std::int32_t NumAvailableLcmBlocks() const;
+    // Exact equivalent of `NumAvailableLcmBlocks() > threshold`, using O(1)
+    // empty/active bounds and early exit as soon as `threshold + 1` reclaimable
+    // parents are found (or remaining parents cannot exceed `threshold`).
+    bool HasDeviceReclaimableParentsAbove(std::int64_t threshold) const;
     std::int32_t NumEmptyLcmBlocks() const { return store_.DevicePool().NumEmptyLcmBlocks(); }
     std::int32_t TotalLcmBlocks() const { return store_.DevicePool().NumLcmBlocks(); }
     std::int32_t NumAvailableHostLcmBlocks() const;

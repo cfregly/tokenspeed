@@ -170,6 +170,15 @@ public:
         size_ = 0;
     }
 
+    template <typename Fn>
+    void ForEachKey(Fn&& fn) const {
+        for (const Slot& slot : slots_) {
+            if (!Traits::IsEmpty(slot.key)) {
+                fn(slot.key);
+            }
+        }
+    }
+
     std::size_t size() const noexcept { return size_; }
     bool empty() const noexcept { return size_ == 0; }
 
@@ -221,6 +230,10 @@ public:
     bool contains(const Key& key) const { return keys_.contains(key); }
     bool Erase(const Key& key) { return keys_.Erase(key); }
     void clear() { keys_.clear(); }
+    template <typename Fn>
+    void ForEach(Fn&& fn) const {
+        keys_.ForEachKey(std::forward<Fn>(fn));
+    }
     std::size_t size() const noexcept { return keys_.size(); }
     bool empty() const noexcept { return keys_.empty(); }
 

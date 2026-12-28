@@ -1725,17 +1725,30 @@ class ModelExecutor:
                 )
 
                 if can_use_cute_host_byte_ops(self.device):
-                    from tokenspeed_kernel.ops.kvcache import zero_byte_ranges
+                    from tokenspeed_kernel.ops.kvcache import (
+                        copy_byte_ranges,
+                        zero_byte_ranges,
+                    )
 
                     full_buf = unified_storage._full_buffer
                     parent_bytes = unified_storage.host_lcm_block_bytes
+                    needs_byte_variant = (
+                        unified_storage.host_buffer.data_ptr() % 16 != 0
+                        or any(
+                            b % 16 != 0 for b in unified_storage.host_cache_block_bytes
+                        )
+                    )
+                    if parent_bytes >= 32 and full_buf.data_ptr() % 16 == 0:
+                        copy_byte_ranges(full_buf, [(0, 16, 16)], device=self.device)
+                        if needs_byte_variant:
+                            copy_byte_ranges(full_buf, [(0, 1, 1)], device=self.device)
+                    elif parent_bytes >= 2:
+                        copy_byte_ranges(full_buf, [(0, 1, 1)], device=self.device)
                     if parent_bytes > 0:
                         zero_byte_ranges(
                             full_buf, [(0, parent_bytes)], device=self.device
                         )
-                        if unified_storage.host_buffer.data_ptr() % 16 != 0 or any(
-                            b % 16 != 0 for b in unified_storage.host_cache_block_bytes
-                        ):
+                        if needs_byte_variant:
                             zero_byte_ranges(full_buf, [(0, 1)], device=self.device)
 
         ib = self.input_buffers
