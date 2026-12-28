@@ -67,7 +67,8 @@ def prepare_sampling_offsets(
         raise ValueError("sampling position inputs must share a device")
     if rows == 0:
         return
-    if valid_cache_lengths.is_cuda:
+    # Boolean indexing in the CPU reference creates dynamic shapes during capture.
+    if valid_cache_lengths.device.type in ("cuda", "npu"):
         from tokenspeed_kernel.ops.sampling.triton.positions import prepare_offsets
 
         prepare_offsets(valid_cache_lengths, req_pool_indices, extend_lengths, out)

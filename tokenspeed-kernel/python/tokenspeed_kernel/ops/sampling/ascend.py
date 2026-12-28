@@ -29,6 +29,7 @@ def has_mega_verify_sampling() -> bool:
 
 
 SamplingWorkspace = ErrorClass
+gumbel_sample = error_fn
 chain_speculative_sampling_target_only = error_fn
 fused_topk_topp_renorm = error_fn
 mega_verify_sampling = error_fn
@@ -38,6 +39,7 @@ sample_from_probs = error_fn
 verify_chain_greedy = error_fn
 
 if current_platform().is_npu:
+    from tokenspeed_kernel_npu.ops.gumbel import gumbel_sample
     from tokenspeed_kernel_npu.ops.sampling import (
         SamplingWorkspace,
         chain_speculative_sampling_target_only,
@@ -54,6 +56,7 @@ __all__ = [
     "SamplingWorkspace",
     "chain_speculative_sampling_target_only",
     "fused_topk_topp_renorm",
+    "gumbel_sample",
     "has_mega_verify_sampling",
     "mega_verify_sampling",
     "min_p_renorm_prob",

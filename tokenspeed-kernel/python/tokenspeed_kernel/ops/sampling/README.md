@@ -1,5 +1,25 @@
 # Sampling kernels
 
+## Experimental Ascend Gumbel-Max
+
+Select `--sampling-backend ascend_gumbel` to compare per-request FP32
+Gumbel-Max with the default `ascend_full` CDF sampler. The Gumbel backend
+always keys Philox4x32-10 by request seed, absolute predicted position and
+global token ID. For example, use `temperature=1`, `top_p=1`, `top_k=-1`
+and `min_p=0` to sample the full vocabulary. Filtered batches use the
+Ascend filters to mask excluded tokens before adding noise.
+
+The FP32 uniform is bounded by 1e-7 and 1 - 2^-24. This deliberately limits
+the difference between two Gumbel noises to about 19.415. A token farther
+behind the maximum scaled logit cannot win. This backend is for reproducing
+that behavior, not for unbiased sampling of arbitrarily small probabilities.
+
+With a DFlash chain, each target row draws independently at its position.
+Verification emits matching drafts up to the first mismatch and one target
+token. The next request offset follows the committed frontier. Do not use
+`--enable-speculative-sampling` (draft-probability rejection) with this backend.
+There are separate capture variants for unfiltered and mixed batches.
+
 ## Packed grammar masks on Ascend
 
 The sampler reads one int32 per 32 vocabulary IDs. The Ascend implementation

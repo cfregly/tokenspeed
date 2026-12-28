@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+from importlib import import_module
 from typing import TYPE_CHECKING
 
 from tokenspeed_kernel.import_ref import ImportRef
@@ -43,6 +44,7 @@ BUILTIN_SAMPLING_BACKENDS = frozenset(
         "triton_full",
         "sonic",
         "ascend_full",
+        "ascend_gumbel",
     }
 )
 _BACKEND_REGISTRY: dict[str, type[SamplingBackend] | ImportRef] = {
@@ -60,6 +62,10 @@ if current_platform().is_nvidia:
         "tokenspeed.runtime.sampling.backends.sonic", "SonicSamplingBackend"
     )
 if current_platform().is_npu:
+    _BACKEND_REGISTRY["ascend_gumbel"] = ImportRef(
+        "tokenspeed.runtime.sampling.backends.ascend_gumbel",
+        "AscendGumbelSamplingBackend",
+    )
     _BACKEND_REGISTRY["ascend_full"] = ImportRef(
         "tokenspeed.runtime.sampling.backends.ascend_full", "AscendFullSamplingBackend"
     )
@@ -105,12 +111,11 @@ def _is_sampling_backend_available(backend_name: str) -> bool:
         return True
     if backend_name == "sonic":
         return platform.is_nvidia
-    if backend_name == "ascend_full":
+    if backend_name in ("ascend_full", "ascend_gumbel"):
         if not platform.is_npu:
             return False
         try:
-            from tokenspeed.runtime.sampling.backends import ascend_full  # noqa: F401
-
+            import_module(f"tokenspeed.runtime.sampling.backends.{backend_name}")
             return True
         except ImportError:
             return False
