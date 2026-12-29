@@ -56,8 +56,9 @@ struct FlatHashKey<const T*> {
 // the given memory resource (the planner's monotonic arena). Linear probing
 // and backward-shift erase keep no tombstones. Every key bit is mixed before
 // masking: page IDs and pooled node addresses come in regular strides, which
-// would pile into one cluster under a locality-preserving hash. Slot order is
-// deliberately not exposed as a traversal order. Growing and erasing move
+// would pile into one cluster under a locality-preserving hash. ForEachKey
+// visits keys in an unspecified slot order that callers must not rely on.
+// Growing and erasing move
 // values, so a returned pointer lasts until the next insertion, erase or
 // clear. FlatPointerIndex (cache/prefix/flat_pointer_index.h) probes and
 // erases the same way for the prefix index's long-lived handles, caching

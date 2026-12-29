@@ -217,6 +217,12 @@ protected:
             }
             out.reserve(locations.size());
             locations.ForEach([&](CacheBlockLocation loc) { out.push_back(loc); });
+            std::ranges::sort(out, [](CacheBlockLocation a, CacheBlockLocation b) {
+                if (a.lcm_block_id != b.lcm_block_id) {
+                    return a.lcm_block_id < b.lcm_block_id;
+                }
+                return a.slot_index < b.slot_index;
+            });
             return out;
         };
         if (!fitDeviceWithEviction(device_demands, evictions, selection, /*admission_shortfall=*/nullptr,

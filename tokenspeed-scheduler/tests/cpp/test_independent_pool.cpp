@@ -1989,15 +1989,15 @@ TEST(UnifiedHostPoolTest, HasDeviceReclaimableParentsAboveMatchesExactCount) {
 TEST(UnifiedHostPoolTest, ActiveParentsTracksInactiveBoundCandidatesAcrossLifecycleAndRechecksEvictability) {
     // Part A: ActiveParents candidate set stays exact across pre-bound
     // initialization, bind/unbind, ParentRef activation/deactivation, copy/move,
-    // and detached pins, while the default kDisabled mode keeps reference
-    // counting without tracking inactive-bound candidates.
+    // and detached pins, while kDisabled mode keeps reference counting without
+    // tracking inactive-bound candidates.
     {
         BlockPool pool{6, {2}};
         CacheBlockRef prebound = pool.AcquireBlock(0);
         ASSERT_TRUE(prebound);
         const std::int32_t prebound_id = prebound->Location().lcm_block_id;
 
-        ActiveParents disabled_active{pool};
+        ActiveParents disabled_active{pool, ActiveParents::InactiveBoundTracking::kDisabled};
         EXPECT_FALSE(disabled_active.TracksInactiveBound());
         EXPECT_EQ(disabled_active.Count(), 0);
         {
@@ -2119,7 +2119,7 @@ TEST(UnifiedHostPoolTest, ActiveParentsTracksInactiveBoundCandidatesAcrossLifecy
         EXPECT_EQ(gauge.Count(), 0);
     }
 
-    // Part C (Review #3528): CacheStore enables inactive-bound candidate
+    // Part C: CacheStore enables inactive-bound candidate
     // tracking only on the Device gauge and disables it on the Host gauge so
     // large Host pools incur zero candidate-list memory or observer overhead
     // while keeping O(1) active Host parent reference counting.
@@ -4496,7 +4496,7 @@ TEST(UnifiedHostPoolTest, DepletedReserveRestoreSkipsHostCompactSoDecodeProceeds
         ExpectClearCacheClean(scheduler);
     }
 
-    // Subcase 4 (Review #3503): Two Host-primary groups under a depleted
+    // Subcase 4: Two Host-primary groups under a depleted
     // reserve (`reserve = 1`, `empty = 0`). Group A (`host_a`, grain=4,
     // packing=2) has 3 sparse movable parents (3 holes); Group B (`host_b`,
     // grain=8, packing=1) needs 1 fresh parent for `r_ret`'s page-aligned
@@ -4830,7 +4830,7 @@ TEST(UnifiedHostPoolTest, CompactHostParentsForDemandExcludesProtectedHostPrefix
         ASSERT_TRUE(coordinator.ClearCache());
     }
 
-    // Part B (Review #3528 end-to-end Scheduler): A new prompt hits a 32-token
+    // Part B (end-to-end Scheduler): A new prompt hits a 32-token
     // cached Host-primary prefix spanning 5 unpinned cached parents (1 full 8/8
     // host_a parent + 4 host_b parents) while 2 quiescent residents hold sparse
     // 3/8 host_a parents and 0 empty Host parents remain. Because AdmissionShortfall
@@ -4969,7 +4969,7 @@ TEST(UnifiedHostPoolTest, RecordHostCompactionCopiesHandlesChainsSupersededDesti
         EXPECT_EQ(plan.TrackedHostCopyGeneration("host_a", pages[3]), gens[3]);
     }
 
-    // Part B (Review #3528): Large 4,096-move batch runs in linear time with
+    // Part B: Large 4,096-move batch runs in linear time with
     // exact destination indexing, relative ordering, and generation tracking.
     {
         constexpr std::int32_t kNumMoves = 4096;

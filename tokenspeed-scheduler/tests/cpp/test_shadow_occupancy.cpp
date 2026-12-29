@@ -1277,7 +1277,7 @@ TEST(BlockTableAccounting, FromBlocksTableCountsNowhere) {
 
 TEST(BlockTableAccounting, ATableIsBoundBeforeItHoldsABlock) {
     BlockPool pool(8, {1});
-    ActiveParents parents{pool};
+    ActiveParents parents{pool, ActiveParents::InactiveBoundTracking::kDisabled};
     const auto blocks = pool.AcquireBlocks(/*group_id=*/0, /*num=*/2);
     ASSERT_EQ(blocks.size(), 2u);
     BlockTable table = BlockTable::FromBlocks(/*group_id=*/0, blocks, 0);
@@ -1288,7 +1288,7 @@ TEST(BlockTableAccounting, ATableIsBoundBeforeItHoldsABlock) {
 TEST(BlockTableAccountingDeathTest, AParentRefRejectsABlockOfAnotherPool) {
     BlockPool pool(8, {1});
     BlockPool other_pool(8, {1});
-    ActiveParents parents{pool};
+    ActiveParents parents{pool, ActiveParents::InactiveBoundTracking::kDisabled};
     const CacheBlockRef block = other_pool.AcquireBlock(/*group_id=*/0);
     ASSERT_TRUE(block);
     EXPECT_DEATH(

@@ -45,7 +45,7 @@ public:
         kEnabled,
     };
 
-    explicit ActiveParents(BlockPool& pool, InactiveBoundTracking tracking = InactiveBoundTracking::kDisabled)
+    ActiveParents(BlockPool& pool, InactiveBoundTracking tracking)
         : pool_{&pool},
           refs_(static_cast<std::size_t>(pool.NumLcmBlocks()) + 1, 0),
           track_inactive_bound_{tracking == InactiveBoundTracking::kEnabled} {
