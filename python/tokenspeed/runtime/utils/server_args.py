@@ -4482,7 +4482,7 @@ class ServerArgs:
             ):
                 raise ValueError(
                     "Short prefill requires attention DP with forward coordination "
-                    "or shared L3"
+                    "or --kvstore-storage-backend"
                 )
             if window >= intervals[1]:
                 raise ValueError(
@@ -5419,7 +5419,8 @@ class ServerArgs:
             default=ServerArgs.prefill_delay_min_tokens,
             help="A single idle replica may request early admission when the "
             "uncached prompt suffix is strictly shorter than this threshold, excluding replayed cache tokens. "
-            "Requires attention DP and both gate intervals. Set to at least 2 or zero to disable it.",
+            "Requires attention DP, both gate intervals, and either forward coordination or "
+            "--kvstore-storage-backend. Set to at least 2 or zero to disable it.",
         )
         delay.add_argument(
             "--prefill-delay-release-window",

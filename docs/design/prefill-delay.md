@@ -212,6 +212,7 @@ can shift the next ALL point for other prompts. All ranks carry the previous ANY
 runs or the group becomes idle. This deadline still requires a gathered
 demand vote. With single-round mode, a supplemental admission immediately
 before ANY is skipped to avoid consecutive prefill rounds during decode.
+An empty carried ANY deadline also starts the release window when it passes.
 Rejected or unused votes never consume the window. An extra
 slot may move a mixed round earlier and split requests that would have
 batched. Check decode throughput and first-token latency before enabling it.

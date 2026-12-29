@@ -4795,7 +4795,8 @@ fn short_prefill_script(
     for rank in &ranks {
         assert_eq!(rank.outcome, Ok(()));
     }
-    ranks[1].prefixes.clone()
+    let (_, tp_size, _) = layout.sizes();
+    ranks[tp_size].prefixes.clone()
 }
 
 #[test]
@@ -4854,7 +4855,6 @@ fn short_prefill_carried_deadline_script(
         .collect();
     scripts[0][0].push(add("busy", 1, 33, 22));
     scripts[1][1].push(add("first", 100, 17, 1));
-    scripts[1][6].push(add("long", 200, 40, 1));
     scripts[1][10].push(add("late", 300, 17, 1));
     let ranks = run_scripted(
         layout,
@@ -4875,7 +4875,8 @@ fn short_prefill_carried_deadline_script(
     for rank in &ranks {
         assert_eq!(rank.outcome, Ok(()));
     }
-    ranks[1].prefixes.clone()
+    let (_, tp_size, _) = layout.sizes();
+    ranks[tp_size].prefixes.clone()
 }
 
 #[tokio::test(flavor = "multi_thread")]

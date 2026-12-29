@@ -92,10 +92,15 @@ impl Window {
         self.local = None;
         let was_early = std::mem::take(&mut self.early);
         if age == 0 {
-            self.empty_any_age = None;
             // A normal prefill already gave every rank a fresh opportunity.
-            self.until_any = (was_early && rows.iter().any(|r| r[2] > 0))
+            let until_any = (was_early && rows.iter().any(|r| r[2] > 0))
                 .then(|| delay.any_interval - previous_age % delay.any_interval - 1);
+            // The carried ANY deadline can expire on the same round that a
+            // supplemental prefill resets the age counter. Preserve that
+            // empty point so the release window starts at age zero.
+            self.empty_any_age =
+                (until_any == Some(0) && rows.iter().all(|r| r[4] == 0)).then_some(0);
+            self.until_any = until_any;
             return;
         }
         self.until_any = self.until_any.and_then(|n| n.checked_sub(1));

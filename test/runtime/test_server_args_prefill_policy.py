@@ -183,8 +183,10 @@ def test_short_prefill_rejects_ineffective_settings(minimum, window, dp, gate, m
         )
 
 
-def test_short_prefill_requires_a_dp_coordination_group_or_shared_l3():
-    with pytest.raises(ValueError, match="forward coordination or shared L3"):
+def test_short_prefill_requires_a_dp_coordination_group_or_kvstore_backend():
+    with pytest.raises(
+        ValueError, match="forward coordination or --kvstore-storage-backend"
+    ):
         ServerArgs(
             model="x",
             data_parallel_size=2,
