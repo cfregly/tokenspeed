@@ -34,7 +34,10 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused._common import (
     _SWIZZLE_K_S_INNER,
     _TCP_INFLIGHT_CAP_BYTES,
 )
-from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import B_LAYOUT_GDOT128
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
+    B_LAYOUT_GDOT128,
+    WideTile,
+)
 
 
 class _GroupedMoEConfig(NamedTuple):
@@ -81,6 +84,14 @@ _GROUPED_FINALIZE_MOE_CONFIGS = {
 }
 
 
+def _wide_tile_mode(wide_tile: bool, stream_weights: bool) -> WideTile:
+    if not stream_weights:
+        return wide_tile
+    if not wide_tile:
+        raise ValueError("Streaming weight loads require a wide tile")
+    return "streaming"
+
+
 def _stage1_wide_tile(
     wide_tiles: bool,
     block_m: int,
@@ -89,11 +100,15 @@ def _stage1_wide_tile(
     activation_format: str,
     b_layout: int,
     input_sorted: bool,
-) -> bool:
-    """Whether stage 1 takes its wide tile: the configuration asks for it and
-    the call fits the tile (E2M1 rows from token order, GDOT128 weights, the
-    sort block and shape). Other calls keep the general kernel."""
-    return (
+    *,
+    stream_weights: bool,
+) -> WideTile:
+    """Select the gate/up tile for token-order E2M1 rows and GDOT128 weights.
+
+    Streaming loads require the wide tile. Otherwise calls outside its
+    supported shapes use the general kernel.
+    """
+    enabled = (
         wide_tiles
         and activation_format == "e2m1"
         and b_layout == B_LAYOUT_GDOT128.value
@@ -103,6 +118,7 @@ def _stage1_wide_tile(
         and hidden_dim >= 512
         and inter_dim % 128 == 0
     )
+    return _wide_tile_mode(enabled, stream_weights)
 
 
 def _stage2_wide_tile(
@@ -113,11 +129,15 @@ def _stage2_wide_tile(
     activation_format: str,
     b_layout: int,
     reduces: bool,
-) -> bool:
-    """Whether stage 2 (``out_dim`` columns, ``k``-wide rows) takes its wide
-    tile: the configuration asks for it, in reduce mode on 64-row sort
-    blocks over GDOT128 weights. Other calls keep the general kernel."""
-    return (
+    *,
+    stream_weights: bool,
+) -> WideTile:
+    """Select the down tile for E2M1 rows and GDOT128 weights.
+
+    Streaming loads require the wide tile, which runs in reduce mode on
+    64-row sort blocks.
+    """
+    enabled = (
         wide_tiles
         and reduces
         and block_m == 64
@@ -127,6 +147,7 @@ def _stage2_wide_tile(
         and k % 256 == 0
         and k >= 512
     )
+    return _wide_tile_mode(enabled, stream_weights)
 
 
 # Key: hidden width, intermediate width, padded W2 K, local/global experts, top-k.
@@ -157,8 +178,8 @@ _GROUPED_MOE_CONFIGS = {
         ),
         # 64-row blocks on the wide tiles. Measured faster than the general
         # tiles from 3k to 24k rows (one EP rank, served facade) and checked
-        # at 192-2k and 32k-64k rows (see the MoE README). Deferred calls of
-        # at most 256 rows take the route tiles before this table. The upper
+        # at 192-2k and 32k-64k rows (see the MoE README). Through 256 rows
+        # most deferred plans take route tiles before this table. The upper
         # bound is the stage-1 launcher's: token-order E2M1 rows of 2,048
         # bytes must span less than 2^31 bytes.
         (
@@ -175,6 +196,19 @@ _GROUPED_MOE_CONFIGS = {
     )
     for local_experts in (32, 64)
 }
+
+# On the deferred EP4 wide GDOT128 path, one histogram with nine 256-route
+# scatter programs saved 4.04 us per layer (2.19%) through the owner reduction
+# on MI355X. This covers up to 36 eight-token verify blocks. At 289 rows a
+# tenth scatter program competes for the same atomic counters. Keep that
+# unmeasured schedule and other GEMM layouts on their existing sort.
+# Key: hidden, intermediate, local/global experts, top-k.
+_LOCAL_ROUTE_MAP_ROWS = {(4096, 4096, 64, 256, 8): range(257, 289)}
+
+# Muse Spark's concentrated routing reuses one expert across several 32-row
+# groups. From 192 rows the wide GEMMs can share each weight tile across 64
+# rows. Keep route tiles for generic plans where uniform traffic favors them.
+_STREAMING_WIDE_ROWS = {(4096, 4096, 64, 256, 8): range(192, 257)}
 
 # SiTU package prefill, same key and entries; rows outside every range keep the
 # density-based fallback.

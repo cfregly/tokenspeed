@@ -79,6 +79,8 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.prefill_stage1 import (
     B_LAYOUT_GDOT128,
     B_LAYOUT_MFMA16,
     B_LAYOUT_N16,
+    WideTile,
+    _stream_weights,
     _wide_tile_gemm,
     a_operand_lds_layout,
     lds_copy_layout,
@@ -1717,6 +1719,7 @@ def gluon_mxfp4_moe_stage2_e2m1_wide_gfx950(
     SORT_BLOCK_M: gl.constexpr,
     APPLY_ROUTED_WEIGHT: gl.constexpr,
     NUM_XCDS: gl.constexpr,
+    STREAM_WEIGHTS: gl.constexpr,
 ):
     """Reduce-mode E2M1 stage 2 on 64-row x 256-column tiles, 4 waves.
 
@@ -1788,6 +1791,7 @@ def gluon_mxfp4_moe_stage2_e2m1_wide_gfx950(
         N,
         NUM_K_TILES,
         INPUT_SORTED=True,
+        STREAM_WEIGHTS=STREAM_WEIGHTS,
     )
 
     # ---- epilogue: one pass over the 64 x 256 BF16 tile ---------------------
@@ -1946,10 +1950,13 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     deferred_out: torch.Tensor | None = None,
     *,
     b_layout: int,
-    wide_tile: bool,
+    wide_tile: WideTile,
     out_initialized: bool,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 2.
+
+    Set ``wide_tile="streaming"`` to stream packed weights on the wide
+    E2M1 tile. Boolean choices keep the regular weight loads.
 
     ``out_initialized`` says ``out`` already holds its base rows (zeros or
     rows to add onto), so the atomic epilogue skips zeroing it and accumulates
@@ -2015,6 +2022,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
     ``splitk not in {0, 1, None}``; ``sorted_weights=None``.
     """
     # Step 1: validate inputs and reject unsupported modes.
+    stream_weights = _stream_weights(wide_tile, a_format)
     if splitk not in (0, 1, None):
         raise NotImplementedError(f"splitk in {{0, 1}} expected, got {splitk!r}")
     if sorted_weights is None or sorted_weights.numel() == 0:
@@ -2265,6 +2273,7 @@ def invoke_gluon_mxfp4_moe_stage2_1x2(
             APPLY_ROUTED_WEIGHT=do_finalize,
             NUM_XCDS=_NUM_XCDS,
             num_warps=4,
+            STREAM_WEIGHTS=stream_weights,
         )
     else:
         # Step 5: GEMM. Writes either to `partials` (reduce mode) or directly

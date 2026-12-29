@@ -1879,6 +1879,7 @@ if platform.is_amd:
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
         A8W4_SORT_BLOCK_SIZE,
         A8W4_SORTED_DECODE_ROWS,
+        _apply_precomputed_mxfp4,
         gluon_mxfp4_fp8_precomputed_situ,
     )
     from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
@@ -2269,7 +2270,7 @@ if platform.is_amd:
             canonical route outputs, no bias, and the local route map.
         """
 
-        del plan, router_logits, num_tokens_global, max_num_tokens_per_gpu
+        del router_logits, num_tokens_global, max_num_tokens_per_gpu
         del enable_pdl
         if do_finalize and deferred_out is not None:
             raise ValueError("deferred_out requires do_finalize=False")
@@ -2281,7 +2282,7 @@ if platform.is_amd:
         swiglu_alpha, swiglu_limit, swiglu_beta = _swiglu_args(w)
         w13_precision_config = w.w13_precision_config
         w2_precision_config = w.w2_precision_config
-        return gluon_mxfp_precomputed_mxfp4_fused_moe(
+        return _apply_precomputed_mxfp4(
             x,
             topk_weights,
             topk_ids,
@@ -2301,6 +2302,8 @@ if platform.is_amd:
             swiglu_beta=swiglu_beta,
             out=out,
             deferred_out=deferred_out,
+            out_addend=None,
+            assume_concentrated_routes=plan.get("routing_profile") == "muse_spark",
         )
 
     def _warmup_a4w4_ep_deferred(plan: dict, w: torch.nn.Module) -> None:
@@ -2308,8 +2311,10 @@ if platform.is_amd:
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused import (
             _extract_gluon_raw_s,
             _extract_gluon_raw_w,
+            _has_ep4_gdot128_aliases,
         )
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
+            _LOCAL_ROUTE_MAP_ROWS,
             _ROUTE_TILE_CONFIGS,
         )
         from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.scale_layout import (
@@ -2363,6 +2368,13 @@ if platform.is_amd:
             w.ep_rank * w.num_local_experts,
             w.num_experts,
             w.top_k,
+            plan.get("routing_profile") == "muse_spark"
+            and _has_ep4_gdot128_aliases(
+                w.w13_weight_triton_tensor,
+                w.w13_precision_config.b_mx_scale,
+                w.w2_weight_triton_tensor,
+                w.w2_precision_config.b_mx_scale,
+            ),
             _swiglu_args(w),
             w.w2_precision_config.out_dtype,
         )
@@ -2382,6 +2394,11 @@ if platform.is_amd:
             for min_rows, max_rows, _ in _ROUTE_TILE_CONFIGS.get(route_tile_shape, ())
             for rows in (min_rows, max_rows)
         }
+        if route_tile_shape in _LOCAL_ROUTE_MAP_ROWS:
+            # Consecutive rows cover both alignments of the route count
+            # (rows * 8), even if the warmup limit excludes the next aligned row.
+            first = _LOCAL_ROUTE_MAP_ROWS[route_tile_shape].stop
+            route_tile_rows.update((first, first + 1, (first + 15) // 16 * 16))
         representatives = sorted(
             route_tile_rows
             | {

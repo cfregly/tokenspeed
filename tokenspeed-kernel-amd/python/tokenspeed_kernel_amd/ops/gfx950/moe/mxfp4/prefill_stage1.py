@@ -84,6 +84,8 @@ in for indexing only; the C-side is ``I_r``.
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 from tokenspeed_kernel_amd._triton import gl, gluon, triton
 from tokenspeed_kernel_amd.launch_cache import cached_launch
@@ -306,11 +308,16 @@ def _load_b_data_vgpr(
     b_base_ptr,
     offs_b,
     b_data_k_off,
+    STREAM_WEIGHTS: gl.constexpr,
     mask=None,
     other=None,
 ):
     return gl.amd.cdna4.buffer_load(
-        ptr=b_base_ptr, offsets=offs_b + b_data_k_off, mask=mask, other=other
+        ptr=b_base_ptr,
+        offsets=offs_b + b_data_k_off,
+        mask=mask,
+        other=other,
+        cache=".cs" if STREAM_WEIGHTS else None,
     )
 
 
@@ -380,7 +387,7 @@ def _load_b_pair_vgpr(
     SCALE_DWORD: gl.constexpr,
     RAW_SCALE: gl.constexpr = False,
 ):
-    primary = _load_b_data_vgpr(b_base_ptr, offs_b_primary, b_data_k_off)
+    primary = _load_b_data_vgpr(b_base_ptr, offs_b_primary, b_data_k_off, False)
     if INTERLEAVED:
         if SCALE_DWORD:
             primary_scale = _load_b_scale_dword(
@@ -402,7 +409,7 @@ def _load_b_pair_vgpr(
         secondary = primary
         secondary_scale = primary_scale
     else:
-        secondary = _load_b_data_vgpr(b_base_ptr, offs_b_secondary, b_data_k_off)
+        secondary = _load_b_data_vgpr(b_base_ptr, offs_b_secondary, b_data_k_off, False)
         primary_scale = _load_b_scale_vgpr(
             b_scales_ptr,
             b_scale_offs_primary,
@@ -2697,6 +2704,7 @@ def _wide_load_operands(
     a_scale_group_stride,
     tile_k,
     B_DATA_K_STEP: gl.constexpr,
+    STREAM_WEIGHTS: gl.constexpr,
 ):
     # Both groups' activation-scale dwords, the weight-scale dwords and the
     # weights of one K tile of the wide stage-1 tile. Loads complete in issue
@@ -2723,7 +2731,7 @@ def _wide_load_operands(
     b_words = _load_b_scale_vgpr(
         b_scales_words_ptr, b_scale_offs, tile_k, SCALE_WORDS_PER_K_TILE
     )
-    b = _load_b_data_vgpr(b_base_ptr, offs_b, tile_k * B_DATA_K_STEP)
+    b = _load_b_data_vgpr(b_base_ptr, offs_b, tile_k * B_DATA_K_STEP, STREAM_WEIGHTS)
     return b, b_words, a_words_group0, a_words_group1
 
 
@@ -2756,6 +2764,7 @@ def _wide_k_tile(
     dot_a_layout: gl.constexpr,
     a_scale_layout: gl.constexpr,
     b_scale_layout: gl.constexpr,
+    STREAM_WEIGHTS: gl.constexpr,
 ):
     # One K tile of the wide stage-1 tile: issue tile k + 1's register
     # operands (LOAD_NEXT) and tile k + 2's activation copy into
@@ -2774,6 +2783,7 @@ def _wide_k_tile(
                 a_scale_group_stride,
                 tile_k + 1,
                 B_DATA_K_STEP,
+                STREAM_WEIGHTS=STREAM_WEIGHTS,
             )
         )
     else:
@@ -2846,6 +2856,7 @@ def _wide_tile_gemm(
     N_TOTAL: gl.constexpr,
     NUM_K_TILES: gl.constexpr,
     INPUT_SORTED: gl.constexpr,
+    STREAM_WEIGHTS: gl.constexpr,
 ):
     """E2M1 x E2M1 GEMM of one 64-row x 256-column tile over sorted routes.
 
@@ -3002,6 +3013,7 @@ def _wide_tile_gemm(
         a_scale_group_stride,
         0,
         B_DATA_K_STEP,
+        STREAM_WEIGHTS=STREAM_WEIGHTS,
     )
     acc_group0 = gl.zeros((GROUP_M, BLOCK_N), dtype=gl.float32, layout=mfma_layout)
     acc_group1 = gl.zeros((GROUP_M, BLOCK_N), dtype=gl.float32, layout=mfma_layout)
@@ -3041,6 +3053,7 @@ def _wide_tile_gemm(
                 dot_a_layout,
                 a_scale_layout,
                 b_scale_layout,
+                STREAM_WEIGHTS=STREAM_WEIGHTS,
             )
         )
         slot_cur, slot_next, slot_free = slot_next, slot_free, slot_cur
@@ -3073,6 +3086,7 @@ def _wide_tile_gemm(
                 dot_a_layout,
                 a_scale_layout,
                 b_scale_layout,
+                STREAM_WEIGHTS=STREAM_WEIGHTS,
             )
         )
         slot_cur, slot_next, slot_free = slot_next, slot_free, slot_cur
@@ -3106,6 +3120,7 @@ def _wide_tile_gemm(
                 dot_a_layout,
                 a_scale_layout,
                 b_scale_layout,
+                STREAM_WEIGHTS=STREAM_WEIGHTS,
             )
         )
         slot_cur, slot_next, slot_free = slot_next, slot_free, slot_cur
@@ -3140,6 +3155,7 @@ def _wide_tile_gemm(
             dot_a_layout,
             a_scale_layout,
             b_scale_layout,
+            STREAM_WEIGHTS=STREAM_WEIGHTS,
         )
     )
     acc_group0, acc_group1, _, _, _, _ = _wide_k_tile(
@@ -3170,6 +3186,7 @@ def _wide_tile_gemm(
         dot_a_layout,
         a_scale_layout,
         b_scale_layout,
+        STREAM_WEIGHTS=STREAM_WEIGHTS,
     )
 
     return acc_group0, acc_group1
@@ -3233,6 +3250,7 @@ def gluon_mxfp4_moe_stage1_e2m1_wide_gfx950(
     SWIGLU_BETA: gl.constexpr,
     DO_SITU: gl.constexpr,
     SITU_LINEAR_BETA: gl.constexpr,
+    STREAM_WEIGHTS: gl.constexpr,
 ):
     """E2M1 stage 1 on 64-row x 256-weight-row tiles (128 outputs), 4 waves.
 
@@ -3289,6 +3307,7 @@ def gluon_mxfp4_moe_stage1_e2m1_wide_gfx950(
         2 * I_r,
         NUM_K_TILES,
         INPUT_SORTED=False,
+        STREAM_WEIGHTS=STREAM_WEIGHTS,
     )
 
     # ---- epilogue: one pass over the 64 x 128 output tile -----------------
@@ -3328,6 +3347,18 @@ def gluon_mxfp4_moe_stage1_e2m1_wide_gfx950(
     )
 
 
+WideTile = bool | Literal["streaming"]
+
+
+def _stream_weights(wide_tile: WideTile, a_format: str) -> bool:
+    """Decode the wide tile selection before either stage can dispatch."""
+    if isinstance(wide_tile, bool):
+        return False
+    if wide_tile != "streaming" or a_format != "e2m1":
+        raise ValueError("Expected a boolean wide_tile or 'streaming' with E2M1 input")
+    return True
+
+
 def invoke_gluon_mxfp4_moe_stage1(
     hidden_states,
     w1,
@@ -3358,9 +3389,12 @@ def invoke_gluon_mxfp4_moe_stage1(
     *,
     b_layout: int,
     num_warps: int,
-    wide_tile: bool,
+    wide_tile: WideTile,
 ):
     """Host-side launcher for Gluon MXFP4 MoE stage 1.
+
+    Set ``wide_tile="streaming"`` to stream packed weights on the wide
+    E2M1 tile. Boolean choices keep the regular weight loads.
 
     ``num_warps`` explicitly selects the stage's subgroup geometry.
     ``wide_tile`` selects ``gluon_mxfp4_moe_stage1_e2m1_wide_gfx950`` (64-row x
@@ -3411,6 +3445,7 @@ def invoke_gluon_mxfp4_moe_stage1(
       ``dst_type != bfloat16``.
     """
     # Step 1: validate inputs and reject unsupported modes.
+    stream_weights = _stream_weights(wide_tile, a_format)
     if splitk not in (0, 1, None):
         raise NotImplementedError(
             "invoke_gluon_mxfp4_moe_stage1: splitk in {0, 1} expected "
@@ -3744,6 +3779,7 @@ def invoke_gluon_mxfp4_moe_stage1(
                 1.0 if situ_linear_beta is None else float(situ_linear_beta)
             ),
             num_warps=4,
+            STREAM_WEIGHTS=stream_weights,
         )
         return out
 
