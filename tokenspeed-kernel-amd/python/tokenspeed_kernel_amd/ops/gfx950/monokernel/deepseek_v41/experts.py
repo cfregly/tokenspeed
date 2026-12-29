@@ -2010,10 +2010,12 @@ def down_cols_stage(
     n_scale = task * DC_N + gl.minimum(sn, DC_N - 1)
     m_cur, p_cur = _cols_mid(mb, table, 0, M, TOP_K, INTER, ul, dot_a, a_scale_l)
     for rnd in range(nr):
-        _, _, _, e1 = _cols_units(table, rnd + 1, M, TOP_K, ul)
-        w_nxt = _cols_weights(e1, task, ops, H, INTER, dot_b, b_scale_l)
+        # The poll first: its loop waits for every load in flight (vmcnt 0),
+        # here the current round's, which its MFMA needs anyway.
         f = gl.minimum(((rnd + 1) * NW + fb) * NH + fj, units * NH - 1)
         mb.poll_waves("midf", mb.row_offset(f // FPR) + f % FPR, spin)
+        _, _, _, e1 = _cols_units(table, rnd + 1, M, TOP_K, ul)
+        w_nxt = _cols_weights(e1, task, ops, H, INTER, dot_b, b_scale_l)
         m_nxt, p_nxt = _cols_mid(
             mb, table, rnd + 1, M, TOP_K, INTER, ul, dot_a, a_scale_l
         )
