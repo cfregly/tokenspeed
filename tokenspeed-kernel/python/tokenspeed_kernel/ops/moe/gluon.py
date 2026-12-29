@@ -2368,6 +2368,8 @@ if platform.is_amd:
             w.ep_rank * w.num_local_experts,
             w.num_experts,
             w.top_k,
+            # Shared W2 depends on the Muse profile even without wide aliases.
+            plan.get("routing_profile") == "muse_spark",
             plan.get("routing_profile") == "muse_spark"
             and _has_ep4_gdot128_aliases(
                 w.w13_weight_triton_tensor,

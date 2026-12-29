@@ -36,6 +36,9 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_common import (
     _direct_mxfp4_mfma,
     _direct_mxfp4_mfma_layouts,
 )
+from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_stage2_shared import (
+    _shared_stage2_k_loop,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -599,39 +602,65 @@ def gluon_mxfp4_moe_stage2_route_tiles_gfx950(
         ncols = n * BLOCK_N + bn
         nscols = n * BLOCK_N + bsn
         acc = gl.zeros((BLOCK_M, BLOCK_N), gl.float32, mfma)
-        acc = _direct_mxfp4_k_loop(
-            acc,
-            ak,
-            bk,
-            ask,
-            bsk,
-            am,
-            asm,
-            x,
-            xscale,
-            w,
-            wscale,
-            xoff,
-            woff,
-            wsoff,
-            ncols,
-            nscols,
-            scale_routes,
-            1,
-            XS0,
-            XS1,
-            SS0,
-            SS1,
-            OUTPUT,
-            INTERMEDIATE,
-            OUTPUT,
-            K_PACKED,
-            KP,
-            KS,
-            PREFETCH_TILES,
-            True,
-            PAIR_SCALES,
-        )
+        if BLOCK_K == 512:
+            gl.static_assert(BLOCK_M == 32 and BLOCK_N == 64 and gl.num_warps() == 4)
+            gl.static_assert(K_PACKED == 2048 and PAIR_SCALES and PREFETCH_TILES == 1)
+            acc = _shared_stage2_k_loop(
+                acc,
+                bk,
+                bsk,
+                asm + ask,
+                x,
+                xscale,
+                w,
+                wscale,
+                xoff,
+                woff,
+                wsoff,
+                ncols,
+                nscols,
+                scale_routes,
+                XS0,
+                XS1,
+                SS0,
+                SS1,
+                OUTPUT,
+                count,
+            )
+        else:
+            acc = _direct_mxfp4_k_loop(
+                acc,
+                ak,
+                bk,
+                ask,
+                bsk,
+                am,
+                asm,
+                x,
+                xscale,
+                w,
+                wscale,
+                xoff,
+                woff,
+                wsoff,
+                ncols,
+                nscols,
+                scale_routes,
+                1,
+                XS0,
+                XS1,
+                SS0,
+                SS1,
+                OUTPUT,
+                INTERMEDIATE,
+                OUTPUT,
+                K_PACKED,
+                KP,
+                KS,
+                PREFETCH_TILES,
+                True,
+                PAIR_SCALES,
+            )
         sm = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, mfma))[:, None]
         sn = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, mfma))[None, :]
         destinations = gl.load(sorted_routes + start + gl.minimum(sm, count - 1))

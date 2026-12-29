@@ -250,8 +250,8 @@ class _RouteTileStage(NamedTuple):
     ``prefetch_tiles`` (``PREFETCH_TILES``) is how many K tiles' loads it
     keeps in flight ahead of the MFMA. ``num_warps`` is the launch's
     ``num_warps``, which on gfx950 counts waves (wavefronts) per program.
-    ``pair_scales`` lets each lane read both weight scales for a 256-wide
-    K tile in one aligned word. Byte-offset panels use separate loads.
+    ``pair_scales`` lets a lane read two weight scales per 256-wide
+    K slice in one aligned word. Byte-offset panels use separate loads.
     """
 
     block_n: int
@@ -366,6 +366,7 @@ _EP_ROUTE_TILES = _ID_ROUTE_TILES + (
 # were up to 3% slower per row count on average with just the tile changes.
 _EP4_WIDE_STAGE1 = _RouteTileStage(256, 256, 1, 4, pair_scales=True)
 _EP4_VERIFY_STAGE2 = _RouteTileStage(64, 256, 1, 1, pair_scales=True)
+_EP4_SHARED_STAGE2 = _RouteTileStage(64, 512, 1, 4, pair_scales=True)
 _EP4_ROUTE_TILES = _ID_ROUTE_TILES + (
     (
         17,

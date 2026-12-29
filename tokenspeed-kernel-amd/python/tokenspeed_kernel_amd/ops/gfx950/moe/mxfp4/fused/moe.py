@@ -84,6 +84,8 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.routing import (
     gluon_route_supported,
 )
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.fused.tuning import (
+    _EP4_SHARED_STAGE2,
+    _EP4_VERIFY_STAGE2,
     _LOCAL_ROUTE_MAP_ROWS,
     _ROUTE_TILE_MAX_M,
     _STREAMING_WIDE_ROWS,
@@ -1565,6 +1567,7 @@ def _maybe_precomputed_mxfp4_direct_mfma_decode(
     out_dtype: torch.dtype,
     max_m: int,
     route_tile_max_m: int,
+    assume_concentrated_routes: bool,
     precomputed_topk_weights: torch.Tensor | None,
     precomputed_topk_ids: torch.Tensor | None,
     swiglu_alpha: float,
@@ -1736,6 +1739,14 @@ def _maybe_precomputed_mxfp4_direct_mfma_decode(
     )
     if use_route_tiles:
         assert route_tile_config is not None
+        # The shared K512 loop reads aligned scale words. Keep the ordinary
+        # byte-load path for unaligned panels and models without the Muse hint.
+        if (
+            assume_concentrated_routes
+            and route_tile_config.stage2 is _EP4_VERIFY_STAGE2
+            and _can_load_scale_pairs(w2_scale)
+        ):
+            route_tile_config = route_tile_config._replace(stage2=_EP4_SHARED_STAGE2)
         return _launch_mxfp4_route_tiles(
             q_hidden,
             q_hidden_scale,
@@ -2099,6 +2110,7 @@ def _maybe_route_owned_mxfp4_mfma_decode(
         out_dtype=out_dtype,
         max_m=max_m,
         route_tile_max_m=0,
+        assume_concentrated_routes=False,
         precomputed_topk_weights=topk_weights,
         precomputed_topk_ids=topk_ids,
         swiglu_alpha=swiglu_alpha,
@@ -3198,6 +3210,7 @@ def gluon_mxfp_dynamic_mxfp4_fused_moe(
                 out_dtype=out_dtype,
                 max_m=_DECODE_MAX_M,
                 route_tile_max_m=0,
+                assume_concentrated_routes=False,
                 precomputed_topk_weights=precomputed_topk_weights,
                 precomputed_topk_ids=precomputed_topk_ids,
                 swiglu_alpha=swiglu_alpha,
@@ -3536,6 +3549,7 @@ def _apply_precomputed_mxfp4(
         out_dtype=out_dtype,
         max_m=direct_max_m,
         route_tile_max_m=0 if do_finalize or stream_weights else _ROUTE_TILE_MAX_M,
+        assume_concentrated_routes=assume_concentrated_routes,
         precomputed_topk_weights=topk_weights,
         precomputed_topk_ids=topk_ids,
         swiglu_alpha=swiglu_alpha,

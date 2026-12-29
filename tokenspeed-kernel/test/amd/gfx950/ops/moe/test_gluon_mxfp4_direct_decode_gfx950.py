@@ -1411,13 +1411,14 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
             offset = storage[1:].as_strided(s2.shape, s2.stride()).copy_(s2)
             for panel, paired in ((s2, True), (offset, False)):
                 with patch.object(module.w2_precision_config, "b_mx_scale", panel):
-                    warmup(128)
+                    warmup(plan, 128)
+                    destination.fill_(17)
                     with (
                         assert_no_triton_compile(*kernels),
                         patch.object(up, "run", wraps=up.run) as gate,
                         patch.object(down, "run", wraps=down.run) as proj,
                     ):
-                        output, _, mapping = run_actual(destination)
+                        output, _, mapping = run_actual(plan, destination, scales)
                     if paired:
                         baseline = output.clone(), mapping.clone()
                     else:
@@ -1428,6 +1429,21 @@ def test_package_muse_changed_graph_inputs(ep_size) -> None:
                     assert gate.call_count == proj.call_count == 1
                     assert gate.call_args.kwargs["PAIR_SCALES"] is True
                     assert proj.call_args.kwargs["PAIR_SCALES"] is paired
+                    shared = ep_size == 4 and paired
+                    assert proj.call_args.kwargs["BLOCK_K"] == (512 if shared else 256)
+            if ep_size == 4:
+                warmup(generic, 128)
+                destination.fill_(17)
+                with (
+                    assert_no_triton_compile(*kernels),
+                    patch.object(down, "run", wraps=down.run) as proj,
+                ):
+                    output, _, mapping = run_actual(generic, destination, scales)
+                assert proj.call_args.kwargs["BLOCK_K"] == 256
+                assert torch.equal(mapping, baseline[1])
+                assert torch.equal(
+                    output.view(torch.int16), baseline[0].view(torch.int16)
+                )
 
         run_reference()
         if ep_size == 4 and rows == 192:
