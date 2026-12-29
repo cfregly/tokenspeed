@@ -56,6 +56,7 @@ CDNA4-swizzled scales in place, through the regular kernels' tile loaders.
 
 from __future__ import annotations
 
+from tokenspeed_kernel_amd import _extern
 from tokenspeed_kernel_amd._extern import wave_popcount_i64, wave_uniform_i32
 from tokenspeed_kernel_amd._triton import aggregate, gl, gluon, triton
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_common import (
@@ -70,7 +71,7 @@ from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.decode_stage1 import (
 from tokenspeed_kernel_amd.ops.gfx950.moe.mxfp4.quantize_gluon import (
     _mxfp4_quantize_tile,
 )
-from tokenspeed_kernel_amd.ops.gfx950.monokernel import mx, schedule, trace
+from tokenspeed_kernel_amd.ops.gfx950.monokernel import mailbox, mx, schedule, trace
 from tokenspeed_kernel_amd.ops.gfx950.monokernel.deepseek_v41 import (
     dims,
     moe_input,
@@ -92,6 +93,16 @@ DOWN_DEPTH = gl.constexpr(10)
 # Output columns of an expert-major down block (a unit's picks), and the
 # blocks of a task: a task's polls and staged picks serve all its blocks.
 DY_N = gl.constexpr(128)
+# From 9 to 16 rows (cols_down) up puts each pick's intermediate as plain words (``mid``: the
+# E2M1 bytes, then a word an exponent, MID_WORDS a pick, 16-byte aligned) and
+# raises a flag a 64-column half (``midf``); down loads them as 16-byte words.
+MID_WORDS = gl.constexpr(96)
+MID_HALF = gl.constexpr(64)
+# Output columns of a down task past one row (:func:`down_cols_stage`): a
+# task a CTA (H / 32 tasks from CTA DC_BASE), on DC_NP MFMA columns.
+DC_N = gl.constexpr(32)
+DC_NP = gl.constexpr(32)
+DC_BASE = gl.constexpr(16)
 DOWN_SUB = gl.constexpr(8)
 # Rows from which down runs expert-major (seven requests' DSpark verify
 # blocks): a task a unit of picks of one expert, its weights streamed once
@@ -146,6 +157,29 @@ def expert_down(rows: int, hidden: int, token_parallel: bool = False) -> bool:
     return rows >= first and hidden % (int(DY_N) * int(DOWN_SUB)) == 0
 
 
+def cols_down(rows) -> bool:
+    """Whether down runs by columns (:func:`down_cols_stage`): 9 to 16 rows."""
+    return 8 < int(rows) <= 16
+
+
+@gluon.constexpr_function
+def cols_rows(rows):
+    """:func:`cols_down` at compile time."""
+    return 8 < int(rows) <= 16
+
+
+def mid_halves(inter: int) -> int:
+    """64-column halves of an expert's interleaved gate / up columns: an up
+    flag each (past one row)."""
+    return 2 * inter // int(MID_HALF)
+
+
+@gluon.constexpr_function
+def mid_nh(inter):
+    """:func:`mid_halves` at compile time."""
+    return 2 * int(inter) // int(MID_HALF)
+
+
 def chain_words(inter: int) -> int:
     """Words of a route's intermediate in ``hw``: the E2M1 bytes, then a
     word an exponent."""
@@ -166,6 +200,11 @@ def regions(
         # [route][H / 2 pairs]: a pick's BF16 down output (expert-major), as
         # tagged pairs.
         ("dy", top_k * hidden // 2),
+        # cols_down: [route][MID_WORDS] words, a pick's intermediate.
+        ("mid", top_k * int(MID_WORDS) // 2),
+        # cols_down: a flag an up half (unit u's half h at u * halves + h,
+        # row_offset(f // per_row) + f % per_row).
+        ("midf", top_k * mid_halves(inter)),
     )
 
 
@@ -182,7 +221,18 @@ def stages(
     token_parallel: bool = False,
 ) -> tuple[Stage, ...]:
     up, down, dcb, red = placement(bases, ("up", "down", "dcb", "red"))
-    if expert_down(rows, hidden, token_parallel):
+    if cols_down(rows):
+        downs = (
+            Stage(
+                "down",
+                hidden // int(DC_N),
+                down,
+                reads=("rt", "mid", "midf")
+                + (("sloc",) if seam.shared_local(rows, token_parallel) else ()),
+                writes=("mpart", "mflag"),
+            ),
+        )
+    elif expert_down(rows, hidden, token_parallel):
         downs = (
             # A task a (unit of picks, DOWN_SUB DY_N columns); units as
             # up's, at most a unit a pick.
@@ -217,7 +267,7 @@ def stages(
             rows * top_k * up_blocks(inter, rows),
             up,
             reads=("rt", "xw", "xflag"),
-            writes=("hw",),
+            writes=("mid", "midf") if cols_down(rows) else ("hw",),
         ),
         *downs,
         Stage(
@@ -963,7 +1013,7 @@ def up_stage_lead(
         acc = _direct_mxfp4_mfma(acc, a, weights[kt][0], a_s, b_s)
     mb.stamp(STAGE, trace.COMPUTED)
     if active:
-        _up_publish(mb, acc, nb, rows, routes, live, INTER, UP_N)
+        _up_publish(mb, acc, nb, rows, routes, live, INTER, UP_N, u)
     mb.stamp(STAGE, trace.END)
     return xs
 
@@ -994,11 +1044,12 @@ def _up_publish(
     live,
     INTER: gl.constexpr,
     UP_N: gl.constexpr,
+    u,
 ):
     """An up task's SwiGLU and its MXFP4 words (block ``nb`` of ``UP_N``
     columns), put as tagged pairs: down polls them, no flag."""
     ql: gl.constexpr = _up_layout(gl.num_warps())
-    _up_put(mb, gl.convert_layout(acc, ql), nb, rows, routes, live, INTER, UP_N)
+    _up_put(mb, gl.convert_layout(acc, ql), nb, rows, routes, live, INTER, UP_N, u)
 
 
 @gluon.jit
@@ -1011,6 +1062,7 @@ def _up_publish_split(
     live,
     INTER: gl.constexpr,
     UP_N: gl.constexpr,
+    u,
 ):
     """:func:`_up_publish` of a 2-split ``[2, M, UP_N]`` chain: the splits
     add in one LDS pass into :func:`_up_layout`."""
@@ -1023,7 +1075,7 @@ def _up_publish_split(
     gl.barrier()
     pl: gl.constexpr = gl.BlockedLayout([1, 4, 2], [16, 4, 1], [1, NW, 1], [2, 0, 1])
     s0, s1 = gl.split(p_smem.permute([1, 2, 0]).load(pl))
-    _up_put(mb, s0 + s1, nb, rows, routes, live, INTER, UP_N)
+    _up_put(mb, s0 + s1, nb, rows, routes, live, INTER, UP_N, u)
 
 
 @gluon.jit
@@ -1036,20 +1088,22 @@ def _up_put(
     live,
     INTER: gl.constexpr,
     UP_N: gl.constexpr,
+    u,
 ):
     """:func:`_up_publish` of products in :func:`_up_layout`: the SwiGLU
     there (a lane's pairs), one conversion into the scaled downcast's
     layout, and the words and exponents put from theirs."""
     M: gl.constexpr = acc.shape[0]
     OUT: gl.constexpr = UP_N // 2
-    CW: gl.constexpr = INTER // 8 + INTER // 32
+    COLS: gl.constexpr = cols_rows(schedule.rows(mb.plan))
+    CW: gl.constexpr = MID_WORDS if COLS else INTER // 8 + INTER // 32
     # The rows' word offsets and live bits through LDS: read back in the
     # words' and exponents' layouts past the downcast's conversion (its
     # barrier orders them), not converted there.
     t1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
     base_smem = gl.allocate_shared_memory(gl.int32, [M], t1)
     live_smem = gl.allocate_shared_memory(gl.int32, [M], t1)
-    base_smem.store(mb.row_offset(rows) + routes * CW)
+    base_smem.store((2 if COLS else 1) * mb.row_offset(rows) + routes * CW)
     live_smem.store(live.to(gl.int32))
     gate, linear = gl.split(acc.reshape((M, OUT, 2)))
     if LIMIT > 0.0:
@@ -1065,13 +1119,30 @@ def _up_put(
     wj = gl.arange(0, OUT // 8, gl.SliceLayout(0, wl))[None, :]
     wbase = base_smem.load(gl.SliceLayout(1, wl))[:, None]
     wlive = live_smem.load(gl.SliceLayout(1, wl))[:, None] != 0
-    mb.put("hw", wbase + nb * (OUT // 8) + wj, words, mask=wlive)
     scale = scale.to(gl.int32)
     sl: gl.constexpr = scale.type.layout
     sj = gl.arange(0, OUT // 32, gl.SliceLayout(0, sl))[None, :]
     sbase = base_smem.load(gl.SliceLayout(1, sl))[:, None]
     slive = live_smem.load(gl.SliceLayout(1, sl))[:, None] != 0
-    mb.put("hw", sbase + INTER // 8 + nb * (OUT // 32) + sj, scale, mask=slive)
+    if COLS:
+        # Plain words, then the task's halves' flags (a 128-column task
+        # covers two): the column down polls a round's flags, then loads.
+        mb.store_words("mid", wbase + nb * (OUT // 8) + wj, words, mask=wlive)
+        mb.store_words(
+            "mid", sbase + INTER // 8 + nb * (OUT // 32) + sj, scale, mask=slive
+        )
+        NH: gl.constexpr = UP_N // MID_HALF
+        FPR: gl.constexpr = schedule.dims(mb.plan).top_k * mid_nh(INTER)
+        f0 = u * mid_nh(INTER) + nb * NH
+        flags = ()
+        masks = ()
+        for h in gl.static_range(NH):
+            flags += (mb.row_offset((f0 + h) // FPR) + (f0 + h) % FPR,)
+            masks += (True,)
+        mb.raise_flags("midf", flags, masks)
+    else:
+        mb.put("hw", wbase + nb * (OUT // 8) + wj, words, mask=wlive)
+        mb.put("hw", sbase + INTER // 8 + nb * (OUT // 32) + sj, scale, mask=slive)
 
 
 @gluon.jit
@@ -1245,7 +1316,7 @@ def up_stage_half(
             )
             acc = _direct_mxfp4_mfma(acc, a, weights[j][0], a_s, weights[j][1])
         mb.stamp(STAGE, trace.COMPUTED)
-        _up_publish_split(mb, acc, nb, rows, routes, live, INTER, UP_N)
+        _up_publish_split(mb, acc, nb, rows, routes, live, INTER, UP_N, u)
     mb.stamp(STAGE, trace.END)
 
 
@@ -1424,7 +1495,7 @@ def _up_stage_slots(
             b_s = _mx_scale(weights[kt - kt % 2][1], kt, n_cols_s, bsk, H // 32)
             acc = _direct_mxfp4_mfma(acc, a, weights[kt][0], a_s, b_s)
         mb.stamp(STAGE, trace.COMPUTED)
-        _up_publish(mb, acc, nb, rows, routes, live, INTER, UP_N)
+        _up_publish(mb, acc, nb, rows, routes, live, INTER, UP_N, u)
     mb.stamp(STAGE, trace.END)
 
 
@@ -1714,6 +1785,306 @@ def down_stage(
         # A flag a 64 columns (red's and the join's unit).
         for j in gl.static_range(DN // DOWN_N):
             mr.raise_flag_peers("mflag", RANK * (H // DOWN_N) + cb * (DN // DOWN_N) + j)
+    mb.stamp(STAGE, trace.END)
+
+
+@gluon.constexpr_function
+def _cols_layouts(NW):
+    """The column down's batched MFMA (a wave a unit) and its operands."""
+    mfma = gl.amd.AMDMFMALayout(
+        version=4,
+        instr_shape=[16, 16, 128],
+        transposed=True,
+        warps_per_cta=[int(NW), 1, 1],
+    )
+    dot_a = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=16)
+    dot_b = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=16)
+    return mfma, dot_a, dot_b
+
+
+@gluon.jit
+def _cols_units(table, rnd, M: gl.constexpr, TOP_K: gl.constexpr, layout):
+    """Round ``rnd``'s units of :func:`pick_table` (wave ``b`` unit ``NW rnd
+    + b``) as ``[NW, M]`` tensors in ``layout``: each place's row, route and
+    whether it holds a pick, and each wave's expert (-1 past the units)."""
+    units, tab = table[2], table[3]
+    PP: gl.constexpr = tab.shape[0]
+    NW: gl.constexpr = gl.num_warps()
+    bi = gl.arange(0, NW, gl.SliceLayout(1, layout))[:, None]
+    w = gl.zeros([NW, M], gl.int32, layout)
+    for b in gl.static_range(NW):
+        u = rnd * NW + b
+        row = tab.index(gl.minimum(u, PP - 1)).load(gl.SliceLayout(0, layout))
+        row = gl.where(u < units, row, 0)
+        w = gl.where(bi == b, row[None, :], w)
+    pick = (w & 0xFFFF) - 1
+    expert = gl.max(w >> 16, axis=1) - 1
+    live = pick >= 0
+    pick = gl.maximum(pick, 0)
+    return pick // TOP_K, pick % TOP_K, live, expert
+
+
+@gluon.jit
+def _cols_weights(
+    expert, cb, ops, H: gl.constexpr, INTER: gl.constexpr, dot_b, b_scale_l
+):
+    """A round's w2 tiles of a column down task: wave ``b``'s ``DC_N``
+    columns ``DC_N cb ..`` (``DC_NP`` lanes, the rest load nothing) of expert
+    ``expert[b]`` (none past the units), and each even K tile's scale dword
+    (two tiles' exponents)."""
+    eb = gl.convert_layout(expert, gl.SliceLayout(1, gl.SliceLayout(2, dot_b)))[
+        :, None, None
+    ]
+    es = gl.convert_layout(expert, gl.SliceLayout(1, gl.SliceLayout(2, b_scale_l)))[
+        :, None, None
+    ]
+    bk = gl.arange(0, KP, gl.SliceLayout(0, gl.SliceLayout(2, dot_b)))[None, :, None]
+    bn = gl.arange(0, DC_NP, gl.SliceLayout(0, gl.SliceLayout(1, dot_b)))[
+        None, None, :
+    ]
+    sn = gl.arange(0, DC_NP, gl.SliceLayout(0, gl.SliceLayout(2, b_scale_l)))[
+        None, :, None
+    ]
+    sk = gl.arange(0, KS, gl.SliceLayout(0, gl.SliceLayout(1, b_scale_l)))[
+        None, None, :
+    ]
+    w_off = gl.maximum(eb, 0).to(gl.int64) * ops.w2_stride_e
+    s_off = gl.maximum(es, 0).to(gl.int64) * ops.w2s_stride_e
+    n_cols = cb * DC_N + gl.minimum(bn, DC_N - 1)
+    n_scale = cb * DC_N + gl.minimum(sn, DC_N - 1)
+    K_PACKED: gl.constexpr = INTER // 2
+    NKT: gl.constexpr = (K_PACKED + KP - 1) // KP
+    tiles = ()
+    for kt in gl.static_range(NKT):
+        k_pack = kt * KP + bk
+        off = _gluon_dot_preshuffled_w_offset(w_off, k_pack, n_cols, H)
+        b = gl.amd.cdna4.buffer_load(
+            ptr=ops.w2,
+            offsets=off.to(gl.int32),
+            mask=(k_pack < K_PACKED) & (eb >= 0) & (bn < DC_N),
+            cache=".cs",
+        )
+        if kt % 2 == 0:
+            word = (
+                s_off
+                + (n_scale // 32).to(gl.int64) * ops.w2s_stride_nb
+                + (kt // 2) * 256
+                + sk * 64
+                + (n_scale % 16) * 4
+            )
+            sw = gl.amd.cdna4.buffer_load(
+                ptr=ops.w2_scale.to(gl.pointer_type(gl.int32), bitcast=True),
+                offsets=(word // 4).to(gl.int32),
+                mask=(es >= 0) & (sk >= 0) & (sn < DC_N),
+            )
+        else:
+            sw = 0
+        tiles += ((b, sw),)
+    return tiles
+
+
+@gluon.jit
+def _cols_mid(
+    mb, table, rnd, M: gl.constexpr, TOP_K: gl.constexpr, INTER: gl.constexpr,
+    ul, dot_a, a_scale_l,
+):
+    """Round ``rnd``'s A operands: wave ``b``'s unit's picks' ``mid`` words
+    (16-byte loads past the caches) and exponents, a pair a K tile; and the
+    picks' rows, routes and liveness in ``ul``."""
+    K_PACKED: gl.constexpr = INTER // 2
+    K_SCALES: gl.constexpr = INTER // 32
+    NKT: gl.constexpr = (K_PACKED + KP - 1) // KP
+    rows, routes, live, _ = _cols_units(table, rnd, M, TOP_K, ul)
+    base = 2 * mb.row_offset(rows) + routes * MID_WORDS
+    ba = gl.convert_layout(base, gl.SliceLayout(2, dot_a))[:, :, None]
+    la = gl.convert_layout(live, gl.SliceLayout(2, dot_a))[:, :, None]
+    bs = gl.convert_layout(base, gl.SliceLayout(2, a_scale_l))[:, :, None]
+    ls = gl.convert_layout(live, gl.SliceLayout(2, a_scale_l))[:, :, None]
+    ak = gl.arange(0, KP, gl.SliceLayout(0, gl.SliceLayout(1, dot_a)))[None, None, :]
+    sj = gl.arange(0, KS, gl.SliceLayout(0, gl.SliceLayout(1, a_scale_l)))[
+        None, None, :
+    ]
+    mid8 = mb._words("mid").to(gl.pointer_type(gl.uint8), bitcast=True)
+    mid32 = mb._words("mid")
+    avs = ()
+    for kt in gl.static_range(NKT):
+        kb = kt * KP + ak
+        a = gl.amd.cdna4.buffer_load(
+            mid8, 4 * ba + kb, mask=la & (kb < K_PACKED), cache=".cv"
+        )
+        ks = kt * KS + sj
+        a_s = gl.amd.cdna4.buffer_load(
+            mid32, bs + INTER // 8 + ks, mask=ls & (ks < K_SCALES), cache=".cv"
+        )
+        avs += ((a, a_s),)
+    return avs, (rows, routes, live)
+
+
+@gluon.jit
+def down_cols_stage(
+    mb,
+    task,
+    ops,
+    H: gl.constexpr,
+    INTER: gl.constexpr,
+    RANK: gl.constexpr,
+    table,
+    STAGE: gl.constexpr,
+    stash=None,
+    jtask=0,
+    jlive=False,
+    tops=None,
+):
+    """Task ``task`` of down from 9 to 16 rows: output columns ``DC_N task
+    ..`` of every row (a task a CTA). The launch's units (:func:`pick_table`)
+    run a wave a unit, ``NW`` a round, on a batched MFMA: wave ``b``'s unit's
+    picks' ``mid`` words times its expert's w2 rows. The weights issue a
+    round ahead, the first before any wait; a wave polls its next unit's up
+    flags alone and loads that unit's intermediate a round ahead, so the
+    rounds of the units whose up tasks are done run under the later ones. Each
+    expert's weights stream once a task. A pick's chain is rounded to BF16
+    and kept in LDS; a row's routes then add in route order, each times its
+    BF16 route weight (``down_stage``'s arithmetic)."""
+    mb.stamp(STAGE, trace.START)
+    R: gl.constexpr = schedule.rows(mb.plan)
+    RP: gl.constexpr = triton.next_power_of_2(R)
+    TOP_K: gl.constexpr = schedule.dims(mb.plan).top_k
+    NW: gl.constexpr = gl.num_warps()
+    units, tab = table[2], table[3]
+    M: gl.constexpr = tab.shape[1]
+    PP: gl.constexpr = tab.shape[0]
+    lays: gl.constexpr = _cols_layouts(NW)
+    mfma: gl.constexpr = lays[0]
+    dot_a: gl.constexpr = lays[1]
+    dot_b: gl.constexpr = lays[2]
+    a_scale_l: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(dot_a, [NW, M, KS])
+    b_scale_l: gl.constexpr = gl.amd.cdna4.get_mfma_scale_layout(
+        dot_b, [NW, DC_NP, KS]
+    )
+    ul: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])
+    K_PACKED: gl.constexpr = INTER // 2
+    K_SCALES: gl.constexpr = INTER // 32
+    NKT: gl.constexpr = (K_PACKED + KP - 1) // KP
+    NH: gl.constexpr = mid_nh(INTER)
+    FPR: gl.constexpr = TOP_K * NH
+    nr = (units + NW - 1) // NW
+    _, _, _, e0 = _cols_units(table, 0, M, TOP_K, ul)
+    w_cur = _cols_weights(e0, task, ops, H, INTER, dot_b, b_scale_l)
+    if stash is not None:
+        loaded = seam.stash_load(mb, jtask, tops, H, jlive)
+    # The routes' weights of every row (route order), and every unit's up
+    # halves' flags.
+    gl_: gl.constexpr = gl.BlockedLayout([1, 1, 4], [4, 1, 16], [NW, 1, 1], [2, 1, 0])
+    cl: gl.constexpr = gl.SliceLayout(1, gl_)
+    gr = gl.arange(0, RP, gl.SliceLayout(1, cl))[:, None]
+    gk = gl.arange(0, 8, gl.SliceLayout(0, cl))[None, :]
+    gates = mb.poll(
+        router.rt_region(mb.plan),
+        mb.row_offset(gr) + TOP_K + gl.minimum(gk, TOP_K - 1),
+    ).to(gl.float32, bitcast=True)
+    if stash is not None:
+        seam.stash_store(stash, loaded)
+    gl.barrier()
+    mb.stamp(STAGE, trace.READY)
+    # A wave waits for its own unit's up halves alone (a lane a flag), each
+    # round: the waves do not meet until the combine.
+    gl.static_assert(NH <= 64, "a lane a half")
+    fl2: gl.constexpr = gl.BlockedLayout([1, 1], [1, 64], [NW, 1], [1, 0])
+    fb = gl.arange(0, NW, gl.SliceLayout(1, fl2))[:, None]
+    fj = gl.minimum(gl.arange(0, 64, gl.SliceLayout(0, fl2))[None, :], NH - 1)
+    spin = (gl.arange(0, 64 * NW, mailbox.lane_layout(NW)) >= 0).to(gl.int32)
+    f = gl.minimum(fb * NH + fj, units * NH - 1)
+    mb.poll_waves("midf", mb.row_offset(f // FPR) + f % FPR, spin)
+    sl1: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    c_smem = gl.allocate_shared_memory(gl.int32, [RP * 8 * DC_NP], sl1)
+    c_addr = seam._lds_address(c_smem)
+    cn = gl.arange(0, DC_NP, gl.SliceLayout(0, gl.SliceLayout(1, mfma)))[
+        None, None, :
+    ]
+    sn = gl.arange(0, DC_NP, gl.SliceLayout(0, gl.SliceLayout(2, b_scale_l)))[
+        None, :, None
+    ]
+    sk = gl.arange(0, KS, gl.SliceLayout(0, gl.SliceLayout(1, b_scale_l)))[
+        None, None, :
+    ]
+    n_scale = task * DC_N + gl.minimum(sn, DC_N - 1)
+    m_cur, p_cur = _cols_mid(mb, table, 0, M, TOP_K, INTER, ul, dot_a, a_scale_l)
+    for rnd in range(nr):
+        _, _, _, e1 = _cols_units(table, rnd + 1, M, TOP_K, ul)
+        w_nxt = _cols_weights(e1, task, ops, H, INTER, dot_b, b_scale_l)
+        f = gl.minimum(((rnd + 1) * NW + fb) * NH + fj, units * NH - 1)
+        mb.poll_waves("midf", mb.row_offset(f // FPR) + f % FPR, spin)
+        m_nxt, p_nxt = _cols_mid(
+            mb, table, rnd + 1, M, TOP_K, INTER, ul, dot_a, a_scale_l
+        )
+        acc = gl.zeros((NW, M, DC_NP), dtype=gl.float32, layout=mfma)
+        for kt in gl.static_range(NKT):
+            ks = kt * KS + gl.arange(
+                0, KS, gl.SliceLayout(0, gl.SliceLayout(1, a_scale_l))
+            )[None, None, :]
+            a_s = gl.where(ks < K_SCALES, m_cur[kt][1] & 255, 127).to(gl.uint8)
+            b_s = _mx_scale(w_cur[kt - kt % 2][1], kt, n_scale, sk, K_SCALES)
+            acc = _direct_mxfp4_mfma(acc, m_cur[kt][0], w_cur[kt][0], a_s, b_s)
+        # A pick's chain rounded to BF16, at its (row, route) in LDS.
+        rows, routes, live = p_cur
+        rc = gl.convert_layout(rows, gl.SliceLayout(2, mfma))[:, :, None]
+        kc = gl.convert_layout(routes, gl.SliceLayout(2, mfma))[:, :, None]
+        lc = gl.convert_layout(live, gl.SliceLayout(2, mfma))[:, :, None]
+        v = acc.to(gl.bfloat16).to(gl.float32)
+        _extern.shared_store_i32_masked(
+            c_addr,
+            (rc * 8 + kc) * DC_NP + cn,
+            v.to(gl.int32, bitcast=True),
+            (lc & (cn < DC_N)).to(gl.int32),
+        )
+        m_cur = m_nxt
+        p_cur = p_nxt
+        w_cur = w_nxt
+    gl.barrier()
+    mb.stamp(STAGE, trace.COMPUTED)
+    got = c_smem.reinterpret(
+        gl.float32, [RP, 8, DC_NP], gl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
+    ).load(gl_)
+    kk = gl.arange(0, 8, gl.SliceLayout(0, gl.SliceLayout(2, gl_)))[None, :, None]
+    total = gl.zeros([RP, DC_NP], gl.float32, cl)
+    for k in gl.static_range(TOP_K):
+        part = gl.sum(gl.where(kk == k, got, 0.0), axis=1)
+        g = gl.sum(gl.where(gk == k, gates, 0.0), axis=1)
+        total += (part.to(gl.bfloat16) * g.to(gl.bfloat16)[:, None]).to(gl.float32)
+    W: gl.constexpr = schedule.world(mb.plan)
+    wl: gl.constexpr = gl.BlockedLayout([1, 1], [4, 16], [NW, 1], [1, 0])
+    wr = gl.arange(0, RP, gl.SliceLayout(1, wl))[:, None]
+    wc = gl.arange(0, DC_NP // 2, gl.SliceLayout(0, wl))[None, :]
+    live_w = (wr < R) & (wc < DC_N // 2)
+    if seam.shared_local(R, schedule.token_parallel(mb.plan)):
+        # The shared expert's partial of the task's columns (shd's, on the
+        # rank), added as the join added spart.
+        sw = mb.poll(
+            "sloc",
+            mb.row_offset(wr) + task * (DC_N // 2) + gl.minimum(wc, DC_N // 2 - 1),
+        )
+        sh = gl.reshape(
+            gl.join(
+                (sw << 16).to(gl.float32, bitcast=True),
+                (sw & -65536).to(gl.float32, bitcast=True),
+            ),
+            [RP, DC_NP],
+        )
+        sh = gl.convert_layout(sh, cl)
+        total = (
+            (total.to(gl.bfloat16).to(gl.float32) + sh).to(gl.bfloat16).to(gl.float32)
+        )
+    word = gl.convert_layout(_row_words(total), wl)
+    index = mb.row_offset(wr) + RANK * (H // 2) + task * (DC_N // 2) + wc
+    if schedule.token_parallel(mb.plan):
+        mb.put_lanes(
+            "mpart", wr // schedule.owner_rows(mb.plan) + wc * 0, index, word,
+            mask=live_w,
+        )
+    else:
+        gl.static_assert(R <= seam.PAIR_ROWS, "tagged pairs")
+        for q in gl.static_range(W):
+            mb.put_peer("mpart", q, index, word, mask=live_w)
     mb.stamp(STAGE, trace.END)
 
 

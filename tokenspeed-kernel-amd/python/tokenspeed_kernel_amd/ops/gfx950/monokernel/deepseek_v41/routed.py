@@ -194,7 +194,26 @@ def routed_stages(
         if active & (not shd_free):
             shared.shd_stage(mb, task, sops, H, INTER, RANK, "shd")
     gl.amd.hint.sched_barrier()
-    if schedule.has_stage(PLAN, "dcb"):
+    if experts.cols_rows(schedule.rows(PLAN)):
+        # A column task a CTA past the CTAs of the up tasks past a round
+        # (their halves) and before the shu CTAs (they end up late).
+        ctask = gl.program_id(0) - experts.DC_BASE
+        if (ctask >= 0) & (ctask < H // experts.DC_N):
+            experts.down_cols_stage(
+                mb,
+                ctask,
+                eops,
+                H,
+                INTER,
+                RANK,
+                picks,
+                "down",
+                stash,
+                jtask,
+                jlive,
+                tops,
+            )
+    elif schedule.has_stage(PLAN, "dcb"):
         # The down tasks go on where the live up tasks end (the CTAs with
         # fewer up tasks take the extra round), dcb's past them.
         NBU: gl.constexpr = 2 * INTER // experts.up_n(schedule.rows(PLAN))
