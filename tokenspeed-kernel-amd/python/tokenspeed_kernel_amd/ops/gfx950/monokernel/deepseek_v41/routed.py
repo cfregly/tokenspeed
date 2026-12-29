@@ -101,6 +101,8 @@ def routed_stages(
                 if shc + nfree * j < NSH:
                     shared.shd_stage(mb, shc + nfree * j, sops, H, INTER, RANK, "shd")
     allh = False
+    # The column down's first CTA: past the CTAs of the up halves.
+    dc_base = experts.DC_BASE
     if schedule.rows(PLAN) > 8 and schedule.rows(PLAN) <= 16:
         # One round of the full tasks, then the rest as 64-column halves on
         # twice as many CTAs (a CTA's second full task streamed its bytes
@@ -108,6 +110,7 @@ def routed_stages(
         NBF: gl.constexpr = 2 * INTER // experts.up_n(schedule.rows(PLAN))
         nfull = picks[2] * NBF
         nhalf = 2 * gl.maximum(nfull - G, 0)
+        dc_base = gl.minimum(gl.maximum(nhalf, experts.DC_BASE), G - H // experts.DC_N)
         # The DSpark draft (top 3: few units) runs every task as 64-column
         # halves on twice the CTAs when they fit the grid (a CTA streams
         # half the bytes; the full tasks left half the CTAs without one).
@@ -197,7 +200,7 @@ def routed_stages(
     if experts.cols_rows(schedule.rows(PLAN)):
         # A column task a CTA past the CTAs of the up tasks past a round
         # (their halves) and before the shu CTAs (they end up late).
-        ctask = gl.program_id(0) - experts.DC_BASE
+        ctask = gl.program_id(0) - dc_base
         if (ctask >= 0) & (ctask < H // experts.DC_N):
             experts.down_cols_stage(
                 mb,
