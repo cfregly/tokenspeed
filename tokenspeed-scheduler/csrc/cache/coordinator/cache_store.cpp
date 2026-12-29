@@ -625,7 +625,8 @@ bool CacheStore::reserveHostSlruProtected(std::size_t group_index, std::uint64_t
     for (const std::size_t g : slru_pool_budget_.cached_groups) {
         current += groups_[g].Index().SlruProtectedCount(*host_pool_) * slru_pool_budget_.group_weights[g];
     }
-    while (current + needed > slru_pool_budget_.max_protected_weight) {
+    const std::int64_t max_current = slru_pool_budget_.max_protected_weight - needed;
+    while (current > max_current) {
         std::optional<std::size_t> victim_group;
         std::uint64_t oldest_epoch = 0;
         for (const std::size_t g : slru_pool_budget_.cached_groups) {
